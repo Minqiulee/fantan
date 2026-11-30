@@ -6,6 +6,7 @@
 <title>羊多一點 · 實時大屏</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%232563eb'/%3E%3Ccircle cx='11' cy='11' r='3' fill='%23fff'/%3E%3Ccircle cx='21' cy='21' r='3' fill='%23fff'/%3E%3C/svg%3E">
 <script src="/shared/i18n.js"></script>
+<script src="/shared/seat-config.js"></script>
 <link rel="stylesheet" href="/bigscreen/style.css">
 </head>
 <body>
@@ -20,11 +21,21 @@
       <div class="hd-sess" id="sessName">—</div>
       <div class="hd-meta">
         <span id="sessMeta"></span>
-        <select class="sess-sel hidden" id="sessSel" aria-label="session"></select>
+        <select class="sess-sel hidden" id="sessSel" aria-label="场次" data-i18n-aria="bs_session"></select>
       </div>
     </div>
     <div class="hd-right">
       <span class="conn" id="connTip" data-i18n="connLost">⚠ 连接中断，正在重试…</span>
+      <!-- 语言：大屏只提供繁体 / 简体两种中文，点一下在两者之间切换 -->
+      <button class="lang-btn" id="langBtn" type="button" aria-label="切换语言">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="12" cy="12" r="10"/>
+          <path d="M2 12h20"/>
+          <path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/>
+        </svg>
+        <span class="lang-code" id="langCode">繁體</span>
+        <span class="lang-swap" aria-hidden="true">⇄</span>
+      </button>
       <span class="clock" id="clock">--:--:--</span>
     </div>
   </header>

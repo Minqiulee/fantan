@@ -54,8 +54,33 @@
   var $ = function (id) { return document.getElementById(id); };
   var seatsEl = $('seats');
 
-  /* ---------- 语言 ---------- */
-  window.I18N.init({ storageKey: 'oe_i18n_locale' });
+  /* ---------- 语言：大屏只提供繁体 / 简体两种中文 ----------
+   * locales 白名单交给 init：页面上不会出现第三种语言，历史存档过 en-US 也会被拉回中文
+   * （否则本机在管理界面选过英文，大屏开出来就是英文）。
+   * 两种语言用顶栏右侧那枚胶囊按钮互切：nextLocale 只在白名单内循环，两项即互为「另一个」。 */
+  window.I18N.init({ storageKey: 'oe_i18n_locale', locales: ['zh-HK', 'zh-CN'] });
+
+  // 语言名一律用该语言自己的写法：简体写「简体」、繁体写「繁體」，两种界面下都认得出
+  var LANG_LABEL = { 'zh-HK': '繁體', 'zh-CN': '简体' };
+
+  /** 刷新按钮上的语言名与提示：悬停/读屏都说清「点一下会切到哪种」 */
+  function updateLangButton() {
+    var cur = window.I18N.getLocale();
+    var next = window.I18N.nextLocale();
+    var code = $('langCode');
+    if (code) code.textContent = LANG_LABEL[cur] || cur;
+    var btn = $('langBtn');
+    if (btn) {
+      var tip = t('bs_langSwitch', { lang: LANG_LABEL[next] || next });
+      btn.setAttribute('title', tip);
+      btn.setAttribute('aria-label', tip);
+    }
+  }
+
+  $('langBtn').addEventListener('click', function () {
+    // setLocale 内部派发 locale-change，整屏重绘统一走下面那个监听，这里不重复渲染
+    window.I18N.setLocale(window.I18N.nextLocale());
+  });
 
   function applyStaticI18n() {
     Array.prototype.forEach.call(document.querySelectorAll('[data-i18n]'), function (el) {
@@ -64,17 +89,27 @@
     Array.prototype.forEach.call(document.querySelectorAll('[data-i18n-ph]'), function (el) {
       el.placeholder = t(el.getAttribute('data-i18n-ph'));
     });
+    Array.prototype.forEach.call(document.querySelectorAll('[data-i18n-aria]'), function (el) {
+      el.setAttribute('aria-label', t(el.getAttribute('data-i18n-aria')));
+    });
     document.title = t('brand') + ' · ' + t('bs_tag');
+    updateLangButton();
   }
-  // 切换语言后重绘所有动态文本（卡片状态/动态标签都由 t() 生成）
-  document.documentElement.addEventListener('locale-change', function () {
-    applyStaticI18n();
-    refreshSeatTags();
-    if (lastPayload) applyState(lastPayload, true);
-    renderTicker();
-  });
 
   var lastPayload = null;
+
+  // 切换语言后重绘所有动态文本（卡片状态 / 牌面 / 席位 / 动态标签全部由 t() 生成，
+  // 光换 data-i18n 的静态文案不够）
+  document.documentElement.addEventListener('locale-change', function () {
+    applyStaticI18n();                                  // 顶栏、统计标题、开奖标题
+    refreshSeatTags();                                  // 贵宾 N
+    renderSessions();                                   // 场次下拉里的「第 N 轮」
+    if (lastPayload) applyState(lastPayload, true);     // 盘面 / 人数 / 开奖数字整屏重绘
+    else setEmpty(stageEmptyOn(), null);                 // 还没收到首帧：只换空态那句提示
+    // 空席不在 cards 里，applyState 的强制重绘扫不到它们，牌面那两行得自己补一遍
+    slots.forEach(function (s) { if (s.pid == null) paintEmpty(s.card); });
+    renderTicker();                                     // 最近动态的标签
+  });
 
   /* ---------- 小工具 ---------- */
   function hhmmss(ms) {
@@ -85,6 +120,36 @@
   function save(k, v) { try { localStorage.setItem(k, v); } catch (e) { /* 隐私模式忽略 */ } }
   function load(k) { try { return localStorage.getItem(k) || ''; } catch (e) { return ''; } }
   function drop(k) { try { localStorage.removeItem(k); } catch (e) { /* 忽略 */ } }
+
+  /* ---------- 默认席位（没有场次时摆什么） ----------
+   * 没有进行中的场次时，桌面不该收起来：空盘本身就是「待开场」的样子，也是现场核对
+   * 号位的参照。这里按默认号段铺一副空桌面，而不是 ensureSeats([]) 把整块桌子抽走。
+   * 号段由 /shared/seat-config.js 下发（服务端 lib/seats.js 是唯一真源，现场号位并不连续，
+   * 所以不能自己拼 1…N）；脚本没加载成功时依次退回 defaultCount 与 6，别让界面空着。 */
+  var DEFAULT_SEAT_NOS = (function () {
+    var cfg = window.SEAT_CONFIG || {};
+    if (cfg.nos && cfg.nos.length) return cfg.nos.slice();
+    var n = Number(cfg.defaultCount) || 6;
+    var out = [];
+    for (var i = 1; i <= n; i++) out.push(i);
+    return out;
+  })();
+
+  /* ---------- 弧心空态提示 ----------
+   * 「等待玩家扫码…」和「当前没有进行中的场次」既是状态也是文案：这里记住用的是哪个 key，
+   * 切语言时按当前语言重写，而不是照搬上一次渲染出来的那句话。
+   * 切换只换字、不动显隐——否则会把「有场次但还没人」错画成「没有场次」。 */
+  var emptyKey = 'bs_waiting';
+
+  /** 弧心当前是否挂着实心提示 */
+  function stageEmptyOn() { return $('empty').classList.contains('on'); }
+
+  function setEmpty(on, key) {
+    if (key) emptyKey = key;
+    var el = $('empty');
+    el.textContent = t(emptyKey);
+    el.classList.toggle('on', !!on);
+  }
 
   setInterval(function () { $('clock').textContent = hhmmss(Date.now()); }, 1000);
   $('clock').textContent = hhmmss(Date.now());
@@ -155,9 +220,8 @@
     $('sessName').textContent = '—';
     $('sessMeta').textContent = '';
     resetBoard();
-    ensureSeats([]);         // 没有场次就没有席位：整块桌面收起
-    $('empty').classList.add('on');
-    $('empty').textContent = t('bs_noSession');
+    ensureSeats(DEFAULT_SEAT_NOS);   // 没有场次也保留默认桌面：席位不收起，只是全空盘
+    setEmpty(true, 'bs_noSession');
   }
 
   function resetBoard() {
@@ -224,8 +288,7 @@
     $('nPicked').textContent = picked;
     if ($('nDraft')) $('nDraft').textContent = draft;
     $('nUnpicked').textContent = Math.max(0, total - picked - draft);
-    $('empty').classList.toggle('on', total === 0);
-    if (total === 0) $('empty').textContent = t('bs_waiting');
+    setEmpty(total === 0, total === 0 ? 'bs_waiting' : null);
   }
 
   /* 桌面尺寸变了（投屏缩放 / 换分辨率）就重算席位——位置是算出来的，不能交给 CSS */
@@ -493,7 +556,8 @@
     };
   }
 
-  /** 空席 = 一张没人动过的盘：整块压暗，不留姓名/状态/提示 */
+  /** 空席 = 一张没人动过的盘：整块压暗，不留姓名/状态/提示
+   *  （牌面那两行「单数羊/双数羊」和键位上的单位仍要跟着语言走——空席也在盘面上摆着） */
   function paintEmpty(card) {
     card.el.setAttribute('data-state', 'empty');
     card.refs.top.style.display = 'none';
@@ -501,8 +565,18 @@
     card.refs.id.removeAttribute('title');
     card.refs.vet.style.display = 'none';
     card.refs.st.textContent = '';
-    card.refs.oe.forEach(function (o) { o.root.classList.remove('sel', 'hit', 'mk'); });
-    card.refs.cells.forEach(function (el) { el.classList.remove('sel', 'hit', 'mk'); });
+    card.refs.oe.forEach(function (o) {
+      o.root.classList.remove('sel', 'hit', 'mk');
+      var odd = o.root.getAttribute('data-oe') === '单';
+      o.lab.textContent = t(odd ? 'oeOddName' : 'oeEvenName');
+      o.nums.textContent = t(odd ? 'oeOddNums' : 'oeEvenNums');
+    });
+    var unit = t('sheepUnit');
+    card.refs.cells.forEach(function (el) {
+      el.classList.remove('sel', 'hit', 'mk');
+      var ku = el.querySelector('.ku');
+      if (ku) ku.textContent = unit;
+    });
     card.el.setAttribute('data-hit', '0');
     card.sig = '';
     card.locked = false;
@@ -540,6 +614,7 @@
     card.refs.top.style.display = '';
     card.refs.id.textContent = p.maskedId || p.id;   // 只展示脱敏标签，明文会员号不下发到浏览器
     card.refs.id.title = p.maskedId || p.id;
+    card.refs.vet.textContent = t('bs_vet');         // 「老玩家」跟着语言走，别沿用上一次的译文
     card.refs.vet.style.display = p.isVeteran ? '' : 'none';
 
     // oe/num 是「当前显示值」：已确认取提交值，未确认取草稿值（服务端算好，前端不猜）
@@ -667,8 +742,7 @@
     // 不在本帧里的：本轮已重置或玩家被移除，连记录一起清掉，避免残留过期数据
     cards.forEach(function (card, pid) { if (!seen[pid]) cards.delete(pid); });
 
-    $('empty').classList.toggle('on', list.length === 0);
-    if (list.length === 0) $('empty').textContent = t('bs_waiting');
+    setEmpty(list.length === 0, list.length === 0 ? 'bs_waiting' : null);
   }
 
   /* ---------- 最近动态 ---------- */
@@ -871,11 +945,11 @@
   function onSessionClosed() {
     closeStream();
     resetBoard();
-    ensureSeats([]);
+    // 场次关掉后回默认桌面：席位不收起（与打开页面时无场次的观感一致）
+    ensureSeats(DEFAULT_SEAT_NOS);
     $('sessName').textContent = '—';
     $('sessMeta').textContent = '';
-    $('empty').classList.add('on');
-    $('empty').textContent = t('bs_noSession');
+    setEmpty(true, 'bs_noSession');
     refreshSessions().then(function () {
       var next = pickSession('');
       if (next && next !== sid) { switchTo(next); return; }

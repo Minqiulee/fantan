@@ -3078,13 +3078,16 @@ const PAGE_ENTRY = {
  * 前端席位配置：浏览器里跑的是原生脚本，拿不到 lib/seats.js（CommonJS），
  * 所以把常量生成一小段 JS 下发，而不是在 public/ 下再抄一份数字——
  * 抄一份就等于又埋了一个「改一处忘一处」的漂移点。
- * 页面里用 window.SEAT_CONFIG.defaultCount / min / max。
+ * 页面里用 window.SEAT_CONFIG.defaultCount / min / max / nos。
+ * nos 是默认号段（默认席位数的席位号清单，现场号位不连续时 1…N 是错的）：
+ * 大屏在没有进行中场次时要按这个号段铺一副空桌面。
  */
 function serveSeatConfig(res) {
   const body = 'window.SEAT_CONFIG = ' + JSON.stringify({
     defaultCount: DEFAULT_SEAT_COUNT,
     min: MIN_SEAT_COUNT,
-    max: MAX_SEAT_COUNT
+    max: MAX_SEAT_COUNT,
+    nos: seatNosFor(DEFAULT_SEAT_COUNT)
   }) + ';\n';
   res.writeHead(200, {
     'Content-Type': MIME['.js'],

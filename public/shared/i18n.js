@@ -133,6 +133,7 @@
       bs_unauthorized: '大屏需要工作人员权限',
       bs_expired: '会话已失效，请重新输入密码',
       bs_hit: '命中',
+      bs_langSwitch: '切换到{lang}',
 
       connLost: '⚠ 连接中断，正在重试…',
       logout: '退出登录',
@@ -564,6 +565,7 @@
       bs_unauthorized: '大屏需要工作人員權限',
       bs_expired: '會話已失效，請重新輸入密碼',
       bs_hit: '命中',
+      bs_langSwitch: '切換到{lang}',
 
       connLost: '⚠ 連接中斷，正在重試…',
       logout: '退出登入',
@@ -995,6 +997,7 @@
       bs_unauthorized: 'The board requires staff access',
       bs_expired: 'Session expired, please enter the password again',
       bs_hit: 'Hit',
+      bs_langSwitch: 'Switch to {lang}',
 
       connLost: '⚠ Connection lost, retrying…',
       logout: 'Log out',
@@ -1314,18 +1317,35 @@
   var LOCALE_ORDER = ['zh-HK', 'zh-CN', 'en-US'];
   var DEFAULT_LOCALE = LOCALE_ORDER[0];
   var STORAGE_KEY = 'oe_i18n_locale';
+  // 页面允许的语言白名单（init 时用 locales 传入）。null = 不限，三种语言全开。
+  // 只提供部分语言的页面（如大屏只做简繁）靠它把历史存档的其它语言挡在外面。
+  var ALLOWED = null;
   var current = null;
 
+  /** 当前页面可用的语言列表：白名单优先，否则为全部预设 */
+  function pool() { return (ALLOWED && ALLOWED.length) ? ALLOWED : LOCALE_ORDER; }
+
+  /** 该语言在本页是否可用（既要语言包存在，也要落在白名单内） */
+  function isAvailable(loc) {
+    if (!loc || !LOCALES[loc]) return false;
+    return !ALLOWED || ALLOWED.indexOf(loc) >= 0;
+  }
+
   function detectLocale() {
+    var list = pool();
     var saved = null;
     try { saved = localStorage.getItem(STORAGE_KEY); } catch (e) { /* ignore */ }
-    if (saved && LOCALES[saved]) return saved;
+    if (isAvailable(saved)) return saved;
     var nav = (global.navigator && (global.navigator.language || global.navigator.userLanguage)) || '';
-    // 优先精确匹配，再退化为主语言前缀（如 zh-HK → zh）
-    if (LOCALES[nav]) return nav;
-    var main = nav.split('-')[0];
-    for (var k in LOCALES) { if (k.indexOf(main) === 0) return k; }
-    return DEFAULT_LOCALE;
+    // 优先精确匹配，再退化为主语言前缀（如 zh-HK → zh），都只在白名单里挑
+    if (isAvailable(nav)) return nav;
+    var main = String(nav).split('-')[0];
+    for (var i = 0; i < list.length; i++) { if (list[i].indexOf(main) === 0) return list[i]; }
+    return list[0] || DEFAULT_LOCALE;
+  }
+
+  function persist(loc) {
+    try { localStorage.setItem(STORAGE_KEY, loc); } catch (e) { /* 隐私模式忽略 */ }
   }
 
   /** 取当前语言包 */
@@ -1352,20 +1372,35 @@
 
   /**
    * 初始化：可覆盖默认 storage key（工作人员端与玩家端各自独立记忆语言）。
+   * opts.locales 可选，传入本页允许的语言数组即可收窄白名单
+   * （如大屏 ['zh-HK','zh-CN']：界面上只有简繁，历史存过的英文会被拉回默认中文）。
    * 必须在页面渲染前调用。返回当前语言。
    */
   function init(opts) {
     opts = opts || {};
     if (opts.storageKey) STORAGE_KEY = opts.storageKey;
+    if (opts.locales && opts.locales.length) {
+      var keep = [];
+      for (var i = 0; i < opts.locales.length; i++) {
+        var loc = opts.locales[i];
+        if (LOCALES[loc] && keep.indexOf(loc) < 0) keep.push(loc);
+      }
+      if (keep.length) ALLOWED = keep;
+    }
     current = detectLocale();
     document.documentElement.setAttribute('lang', current);
+    // 存档里的语言如果被本页白名单挡掉了（如大屏以前存过 en-US），改写成生效值，
+    // 免得每次进来都重算一遍；存档本来就空着的话不写，保持「没选过语言」的语义
+    var saved = null;
+    try { saved = localStorage.getItem(STORAGE_KEY); } catch (e) { /* ignore */ }
+    if (saved && saved !== current) persist(current);
     return current;
   }
 
   function setLocale(loc) {
-    if (!LOCALES[loc]) return false;
+    if (!isAvailable(loc)) return false;
     current = loc;
-    try { localStorage.setItem(STORAGE_KEY, loc); } catch (e) { /* ignore */ }
+    persist(loc);
     var html = document.documentElement;
     html.setAttribute('lang', loc);
     // 触发自定义事件，供页面重新渲染动态文本
@@ -1375,11 +1410,12 @@
 
   function getLocale() { return current; }
 
-  /** 返回「当前语言的下一个」语言（循环），供语言切换按钮调用 */
+  /** 返回「当前语言的下一个」语言（在本页白名单内循环），供语言切换按钮调用 */
   function nextLocale() {
-    var i = LOCALE_ORDER.indexOf(current);
-    if (i < 0) return DEFAULT_LOCALE;
-    return LOCALE_ORDER[(i + 1) % LOCALE_ORDER.length];
+    var list = pool();
+    var i = list.indexOf(current);
+    if (i < 0) return list[0] || DEFAULT_LOCALE;
+    return list[(i + 1) % list.length];
   }
 
   /**

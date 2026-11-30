@@ -18,6 +18,14 @@
 * { margin: 0; padding: 0; box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
 html, body { height: 100%; }
 
+/* 简繁各用本地优先的字族：繁体走港台字形（PingFang HK / 苹方 TC），简体走大陆字形。
+   两套字族的全角宽度一致，牌子、键位、场次名的排版不会因为是繁体就变形。 */
+html[lang="zh-HK"] { --serif: "Songti TC", "Songti SC", "STSong", "Noto Serif CJK TC", "SimSun", serif; }
+html[lang="zh-HK"] body {
+  font-family: -apple-system, "PingFang HK", "PingFang TC", "Microsoft JhengHei",
+    "Hiragino Sans CNS", "Noto Sans CJK HK", "STHeiti", sans-serif;
+}
+
 body {
   font-family: -apple-system, "PingFang SC", "PingFang HK", "Microsoft YaHei", "STHeiti", sans-serif;
   color: var(--text);
@@ -99,6 +107,33 @@ body::after {
 .hd-right { flex: none; display: flex; align-items: center; gap: clamp(10px, 1.2vw, 18px); }
 .conn { font-size: clamp(12px, 1.4vh, 15px); color: var(--bad); font-weight: 700; display: none; }
 .conn.on { display: inline; }
+
+/* 语言切换：顶栏右侧一枚胶囊，与员工端同款，只负责在繁体 / 简体之间互切。
+   「繁體」「简体」都是两个字，语言名按自身写法显示，宽度恒定，切换时不会抖位置。 */
+.lang-btn {
+  flex: none;
+  display: inline-flex; align-items: center; justify-content: center;
+  gap: clamp(4px, .45vw, 8px);
+  padding: clamp(3px, .55vh, 7px) clamp(9px, .9vw, 15px);
+  border-radius: 99px; cursor: pointer; outline: none;
+  font: inherit; font-size: clamp(12px, 1.5vh, 17px); font-weight: 700;
+  color: var(--text);
+  background: rgba(30, 6, 10, .55);
+  border: 1px solid var(--line);
+  box-shadow: inset 0 1px 0 rgba(255, 214, 140, .08);
+  transition: background .15s ease, border-color .15s ease, transform .12s ease;
+}
+.lang-btn svg { width: 1.05em; height: 1.05em; flex: none; opacity: .8; }
+.lang-btn .lang-code {
+  min-width: 2.2em; text-align: center;   /* 简/繁 各 2 字，预留等宽，切换不跳 */
+  letter-spacing: .06em; text-indent: .06em;
+  font-family: var(--serif);
+}
+.lang-btn .lang-swap { font-size: .9em; line-height: 1; opacity: .5; }
+.lang-btn:hover { background: rgba(62, 13, 19, .8); border-color: var(--line-strong); }
+.lang-btn:active { transform: scale(.96); }
+.lang-btn:focus-visible { outline: 2px solid var(--gold); outline-offset: 2px; }
+
 .clock {
   font-size: clamp(15px, 1.9vh, 24px); font-weight: 700; color: var(--muted);
   font-variant-numeric: tabular-nums; letter-spacing: 1.5px;
@@ -222,11 +257,14 @@ body::after {
   transition: filter .25s ease, opacity .25s ease;
 }
 
-/* 名牌：压在盘面顶部的拱形饰件上（姓名 / 老玩家 / 状态） */
+/* 名牌：压在盘面顶部的拱形饰件上（姓名 / 老玩家 / 状态）
+   盒子尺寸被盘面那道拱形锁死（.8%–15%），所以两行字必须在这个高度里排得下：
+   去掉行间距、上下内边距收到 .06em，简繁两种译文的字数不同也不会顶出边框。 */
 .pc-top {
   position: absolute; left: 17.5%; top: .8%; width: 65%; height: 14.2%;
   display: flex; flex-direction: column; align-items: stretch; justify-content: center;
-  gap: .06em; padding: .1em .42em; border-radius: .2em;
+  gap: 0; padding: .06em .4em; border-radius: .2em;
+  overflow: hidden;   /* 席位多、盘面很小时两行字可能差半个像素：宁可内裁，也不许压到牌面上 */
   background: linear-gradient(180deg, rgba(74, 19, 23, .97), rgba(28, 7, 10, .98));
   border: 1px solid rgba(216, 176, 112, .5);
   box-shadow: inset 0 .06em 0 rgba(255, 214, 140, .12), 0 .1em .22em rgba(0, 0, 0, .6);
@@ -236,18 +274,22 @@ body::after {
   width: .34em; height: .34em; border-radius: 50%; flex: none;
   background: var(--dim); box-shadow: 0 0 0 1px rgba(0, 0, 0, .4);
 }
+/* 脱敏号 11 个字符是名牌里最长的一行（带「老玩家」小牌时最容易挤到省略号）：
+   字号收到 .78em、字距归零，把这一行的宽度压回盒内，正常席位不会再出现「…」 */
 .pc-id {
-  flex: 1; min-width: 0; font-size: .84em; font-weight: 800; letter-spacing: .02em;
+  flex: 1; min-width: 0; font-size: .78em; font-weight: 800; letter-spacing: 0;
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
   color: #f6e8c9;
 }
 .pc-vet {
-  flex: none; font-size: .48em; font-weight: 700; letter-spacing: .04em;
-  padding: .1em .4em; border-radius: 2px;
+  flex: none; font-size: .48em; font-weight: 700; letter-spacing: .02em;
+  padding: .08em .34em; border-radius: 2px;
   color: #2f1400; background: linear-gradient(180deg, var(--gold-hi), var(--gold-deep));
 }
 .pc-st {
-  font-size: .52em; line-height: 1.1; letter-spacing: .1em; color: var(--muted);
+  /* 行高要留够：这行带 overflow:hidden（长文案用省略号），行高小于汉字字身高度时
+     字底会被自己裁掉——中文的状态行（已选待确认/未选择）比英文更容易踩到这一点。 */
+  font-size: .52em; line-height: 1.28; letter-spacing: .08em; color: var(--muted);
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis; padding-left: .66em;
 }
 
