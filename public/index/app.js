@@ -200,6 +200,9 @@
 
     // 切换摄像头按钮的 aria/title 也随语言更新
     updateCamSwitchUI();
+
+    // 相机状态行文案随语言重算（该行由脚本维护，无 data-i18n）
+    paintCamState();
   }
 
   /* ---------- Toast ---------- */
@@ -370,6 +373,14 @@
     $('cardPred').classList.toggle('hidden', picking || ph !== 'ready');
     $('cardWait').classList.toggle('hidden', picking || ph !== 'wait');
     $('cardResult').classList.toggle('hidden', picking || ph !== 'done');
+
+    // 扫码页一出现就自动取权限并开相机（不依赖任何按钮）；离开该阶段立刻释放摄像头
+    if (!picking && ph === 'unreg') {
+      autoStartCamera();
+    } else {
+      camAutoStarted = false;
+      if (camActive || camStarting) stopCamera();
+    }
 
     if (ph === 'seat') renderSeatPicker();
 
@@ -975,10 +986,10 @@
     });
   }
 
-  /* ---------- 扫码识别（手动输入通道） ---------- */
-  function handleScannedContent(content) {
+  /* ---------- 扫码识别（相机识别与手动输入共用同一套校验/入库流程） ---------- */
+  function handleScannedContent(content, fromCamera) {
     $('scanErr').textContent = '';
-    if (!sid) { $('scanErr').textContent = t('p_pickHint'); return; }
+    if (!sid) { $('scanErr').textContent = t('p_pickHint'); if (fromCamera) resumeAutoScan(); return; }
     fetch('/api/scan', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ content: content, sid: sid, ut: ut, deviceId: deviceId })
@@ -992,6 +1003,7 @@
           render();
         }
         $('scanErr').textContent = window.I18N.errCode(d.code, d, 'p_err_') || t('p_scanFail');
+        if (fromCamera) resumeAutoScan();
         return;
       }
       pid = d.pid;
@@ -1000,7 +1012,10 @@
       if (!startRules(pid)) toast(t('p_welcome', { n: d.maskedId || d.pid }), 'ok');
       startStream(); // pid 变化，重连以获取 me 视角
       poll();
-    }).catch(function () { $('scanErr').textContent = t('p_scanNetErr'); });
+    }).catch(function () {
+      $('scanErr').textContent = t('p_scanNetErr');
+      if (fromCamera) resumeAutoScan();
+    });
   }
 
   /* ---------- 相机扫码 ---------- */
@@ -1014,6 +1029,29 @@
   var camIndex = -1;        // 当前使用的摄像头在 camList 中的下标
   var camDeviceId = '';     // 当前摄像头设备 id（浏览器可能不返回，为空时按朝向兜底）
   var camHinted = false;    // 「无可切换摄像头」提示是否已展示过
+  var camStarting = false;  // 已发起请求、尚未出画面（权限弹窗等待中 / 初始化中）
+  var camAutoStarted = false; // 本个扫码阶段是否已自动启动过（失败后不自动重试，避免反复弹权限）
+  var camStateKind = 'starting'; // starting | live | error
+  var camErrRaw = null;     // 失败原始错误，用于切换语言后重算文案
+
+  /** 相机状态行文案：语言切换 / 状态变化都从这里取，保证文本与状态一致 */
+  function paintCamState() {
+    var box = $('camState');
+    if (!box) return;
+    var text = '';
+    if (camStateKind === 'live') text = t('p_camTip');
+    else if (camStateKind === 'starting') text = t('p_camStarting');
+    else if (camStateKind === 'error') text = camErrText(camErrRaw);
+    box.setAttribute('data-state', camStateKind);
+    var el = $('camStateText');
+    if (el) el.textContent = text;
+  }
+
+  function setCamState(kind, err) {
+    camStateKind = kind;
+    camErrRaw = err || null;
+    paintCamState();
+  }
 
   var BACK_CAM_RE = /(back|rear|environment|後置|后置|背面)/i;
   var FRONT_CAM_RE = /(front|user|facetime|face|前置|前鏡|前镜|正面)/i;
@@ -1095,12 +1133,13 @@
 
   function multipleCameras() { return camList.length >= 2; }
 
-  /** 彻底失败：复位状态、关闭取景框并提示 */
+  /** 彻底失败：复位状态、关闭取景框并给出明确原因（不再回落成可点击按钮） */
   function failCamera(err) {
     camSeq++;
     var inst = html5Qr;
     html5Qr = null;
     camActive = false;
+    camStarting = false;
     camSwitching = false;
     scanHandled = false;
     if (inst) {
@@ -1109,10 +1148,10 @@
     }
     $('camReader').innerHTML = '';
     $('camBox').classList.add('hidden');
-    $('camBtn').disabled = false;
-    $('camBtn').textContent = t('p_openCam');
     updateCamSwitchUI();
-    if (err) $('scanErr').textContent = camErrText(err);
+    // 原因只落在取景框下方，清掉手动输入区的旧错误，避免两处重复
+    if ($('scanErr')) $('scanErr').textContent = '';
+    setCamState('error', err || new Error('camera unavailable'));
   }
 
   /** 停止并释放当前实例（切换镜头时复用，不改变按钮文案） */
@@ -1132,10 +1171,9 @@
   }
 
   function stopCamera() {
+    camStarting = false;
     detachScanner().then(function () {
       $('camBox').classList.add('hidden');
-      $('camBtn').textContent = t('p_openCam');
-      $('camBtn').disabled = false;
       updateCamSwitchUI();
     });
   }
@@ -1145,15 +1183,17 @@
     if (token !== camSeq) return;
     if (scanHandled) return;
     scanHandled = true;
+    // 识别到内容先释放摄像头（省电、避免同一码被反复识别）；
+    // 若这次内容校验/入库失败，resumeAutoScan() 会自动把取景拉回来
     stopCamera();
-    handleScannedContent(text);
+    handleScannedContent(text, true);
   }
 
   /** 启动相机：opts.deviceId 优先（切换镜头用），否则按 facingMode */
   function startScanner(opts) {
     opts = opts || {};
     if (typeof Html5Qrcode === 'undefined') {
-      $('scanErr').textContent = t('p_camUnavailable');
+      setCamState('error', new Error('Html5Qrcode not loaded'));
       return Promise.reject(new Error('Html5Qrcode not loaded'));
     }
     if (camActive) return Promise.resolve();
@@ -1163,14 +1203,14 @@
     var inst = new Html5Qrcode('camReader');
     html5Qr = inst;
     camActive = true;
+    camStarting = true;
     scanHandled = false;
     // 仅记住「本次切换选中的镜头」用于切换流程；重新打开相机时按默认朝向启动
     camDeviceId = opts.deviceId || '';
 
-    $('scanErr').textContent = '';
+    // 不在这里清 scanErr：自动重启若不慎把上一次识别失败的原因抹掉，玩家就不知道刚才发生了什么
     $('camBox').classList.remove('hidden');
-    $('camBtn').disabled = true;
-    $('camBtn').textContent = t('p_camStarting');
+    setCamState('starting');
     updateCamSwitchUI();
 
     var target = opts.deviceId
@@ -1196,13 +1236,17 @@
         try { inst.stop(); } catch (e) { /* 忽略 */ }
         return;
       }
+      camStarting = false;
+      // 出画面即进入扫描态：无需任何点击
+      setCamState('live');
       return syncCameraList();
     }).catch(function (err) {
-      // 本次启动失败：立即释放，交回调用方决定「重试 / 回退 / 提示」
+      // 本次启动失败：立即释放，交回调用方决定「换镜头 / 提示」
       if (token === camSeq) {
         var cur = html5Qr;
         html5Qr = null;
         camActive = false;
+        camStarting = false;
         scanHandled = false;
         camSeq++;
         if (cur) {
@@ -1216,9 +1260,10 @@
     });
   }
 
+  /** 启动相机（内部调用；界面无手动启动入口） */
   function startCamera() {
-    if (camActive) return;
-    // 每次打开都用默认朝向（前置）；用户手动切换只影响本次会话
+    if (camActive || camStarting) return;
+    // 每次启动都用默认朝向（前置）；用户手动切换只影响本次会话
     startScanner({ facingMode: DEFAULT_FACING }).catch(function (err) {
       // 个别设备不支持 facingMode：退回默认镜头再试一次
       if (/OverconstrainedError|NotFoundError/i.test((err && (err.name || err.message)) || '')) {
@@ -1226,6 +1271,29 @@
       }
       failCamera(err);
     });
+  }
+
+  /** 相机识别失败后自动恢复取景：仍在扫码阶段才重启，避免停在没有画面的死界面 */
+  function resumeAutoScan() {
+    if (picking || phase(state) !== 'unreg') return;
+    camAutoStarted = false;
+    autoStartCamera();
+  }
+
+  /**
+   * 进入扫码页自动启动：唯一入口，由 render() 在扫码阶段调用。
+   * camAutoStarted 保证失败后不会随着轮询反复弹权限；离开扫码阶段或回到前台时才重置。
+   */
+  function autoStartCamera() {
+    if (camActive || camStarting || camAutoStarted) return;
+    camAutoStarted = true;
+
+    // 非安全上下文（http 非 localhost）或浏览器不提供 getUserMedia：直接给结论
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || window.isSecureContext === false) {
+      failCamera(new Error('mediaDevices unavailable'));
+      return;
+    }
+    startCamera();
   }
 
   /**
@@ -1276,7 +1344,6 @@
       });
   }
 
-  $('camBtn').addEventListener('click', startCamera);
   $('camSwitchBtn').addEventListener('click', toggleCamera);
 
   /* 手动输入二维码内容 */
@@ -1533,6 +1600,8 @@
       // 回到前台：重连 SSE 并立即对齐一次
       if (sid) { startStream(); poll(); }
       resumeRules();
+      // 仍在扫码阶段则自动恢复取景：玩家可能刚在系统设置里放行了相机权限
+      if (!picking && phase(state) === 'unreg') { camAutoStarted = false; autoStartCamera(); }
     } else {
       stopCamera();
       closeStream(); // 后台关闭连接，省资源；回前台时重连

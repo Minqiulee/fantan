@@ -366,7 +366,7 @@
         // 单双命中：基于开奖数字奇偶性判定，与语言无关（「单/單」「双/雙」字形差异不再影响结果）
         var pOE = (p.oddEven === '单') === (n % 2 === 1), pN = p.number === n;
         var pOEText = p.oddEven === '单' ? t('odd') : (p.oddEven === '双' ? t('even') : (p.oddEven || '—'));
-        return '<tr><td>' + esc(p.maskedId || p.id) + '</td>' +
+        return '<tr><td>' + esc(p.maskedId || '****') + '</td>' +
           '<td>' + esc(pOEText) + '</td>' +
           '<td>' + esc(p.number != null ? p.number : '—') + '</td>' +
           '<td class="' + (pOE ? 'hit-txt' : 'miss-txt') + '">' + (pOE ? t('hit') : t('miss')) + '</td>' +
@@ -394,7 +394,7 @@
       var cls = p.isVeteran ? 'is-vet' : 'is-new';
       var tag = p.isVeteran ? t('tagVet') : t('tagNew');
       return '<div class="p ' + cls + '">' +
-        '<span class="nm">' + (p.seatNo ? '#' + p.seatNo + ' ' : '') + esc(p.maskedId || p.id) + '</span>' +
+        '<span class="nm">' + (p.seatNo ? '#' + p.seatNo + ' ' : '') + esc(p.maskedId || '****') + '</span>' +
         '<span class="tag-n">' + tag + '</span>' +
         '</div>';
     }).join('');

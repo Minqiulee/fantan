@@ -48,10 +48,10 @@ export function memberRef(plain) {
   return 'm_' + h.slice(0, 32);
 }
 
-/** 会员号 → 页面展示的脱敏 ID（后 4 位）。 */
+/** 会员号 → 页面展示的脱敏 ID（后 3 位）。 */
 export function memberMaskedId(plain) {
   const chars = Array.from(plain);
-  return chars.length <= 4 ? '****' : '****' + chars.slice(-4).join('');
+  return chars.length <= 3 ? '****' : '****' + chars.slice(-3).join('');
 }
 
 export const ADMIN_USERNAME = 'admin';

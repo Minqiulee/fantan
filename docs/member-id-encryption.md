@@ -34,7 +34,7 @@ env: RSA 私钥 + RSA-OAEP 包裹后的 DEK
 |---|---|---|
 | `ref` | `m_` + 32 hex（HMAC-SHA256 前 128 位） | **主键与接口 pid**。确定性、不可逆、跨场次稳定 |
 | `member_enc` | `mid:v1:…`（58 字符） | 落库密文。只在需要复原明文时解密 |
-| `maskedId` | `****7766`（保留后 4 位） | 页面/大屏/员工端展示，永不出现明文 |
+| `maskedId` | `****123`（保留后 3 位） | 页面/大屏/员工端所有列表与详情统一用它，永不出现明文 |
 
 ---
 
@@ -101,7 +101,7 @@ ALTER TABLE round_archive_entry ADD COLUMN IF NOT EXISTS member_enc TEXT;
 
 ```diff
 - { "ok": true, "pid": "VIP00887766", "sid": "main", "status": "known" }
-+ { "ok": true, "pid": "m_2c2882a3633929cb3e5c0c5afba52d9d", "maskedId": "****7766", "sid": "main", "status": "known" }
++ { "ok": true, "pid": "m_2c2882a3633929cb3e5c0c5afba52d9d", "maskedId": "****766", "sid": "main", "status": "known" }
 ```
 
 `pid` 现在是 34 字符的 ref。后续 `/api/predict`、`/api/pick`、`/api/submit`、`/api/leave`、`/api/state?pid=` 的 `pid` 入参一律用这个值 —— 客户端本来就是把 `scan` 返回值原样存进 localStorage 再回传，所以**前端逻辑不用改**，只改了展示。
@@ -111,10 +111,10 @@ ALTER TABLE round_archive_entry ADD COLUMN IF NOT EXISTS member_enc TEXT;
 ```diff
   "players": [
 -   { "id": "VIP00887766", "submitted": true, ... }
-+   { "id": "m_2c2882…", "maskedId": "****7766", "submitted": true, ... }
++   { "id": "m_2c2882…", "maskedId": "****766", "submitted": true, ... }
   ],
 - "me": { "id": "VIP00887766", "oddEven": "单", ... }
-+ "me": { "id": "m_2c2882…", "maskedId": "****7766", "oddEven": "单", ... }
++ "me": { "id": "m_2c2882…", "maskedId": "****766", "oddEven": "单", ... }
 ```
 
 ### 4.3 `GET /api/archive/export.csv`
@@ -179,7 +179,7 @@ npm run member-keygen -- -v 1     # 首次：同时生成 pepper
 新增 `test/member-crypto.test.mjs` 覆盖：
 
 - `ref` 确定性 / 不同号不撞 / 不残留原文；pepper 变化会导致 ref 变化（所以 pepper 不轮换）
-- `mask` 只露后 4 位，≤4 位全遮
+- `mask` 只露后 3 位（`****123`）；不足 4 位全遮，形状固定为 4 星号 + 至多 3 位
 - `seal/open` 往返；密文 `< 200` 字符；篡改密文/认证标签必失败
 - **轮换**：v2 写入、v1 旧密文仍可解；只装 v2 时解 v1 明确报 `KeyConfigError`（不是返回垃圾）
 - **严格读取**：`decodeRow` 在「缺密文」和「ref 与密文不一致」两种情况下都抛错（绝不把 ref 当明文再 hash）
@@ -284,7 +284,7 @@ MEMBER_ID_KEY_VERSION=1   # 回退写入版本（v2 的行仍可读，因为 v2 
 
 1. **不存在明文历史行，因此没有明文兼容路径。** 代价是：如果库里真出现一行 `member_enc IS NULL`（人为改库、迁移脚本写错、从别的环境导入），该场次会**直接打不开**并报 `缺少密文`。这是有意的——静默猜测只会让身份线错得更隐蔽。排查语句见 §7.2 第 2/3 条。
 
-2. **展示层是「脱敏」不是「密文」**。大屏/员工端显示 `****1234` 而不是 58 字符的密文：密文铺到屏上既不可读，也会被同事截图带走。若合规口径要求「展示密文」，把 `maskedId` 换成 `#` + ref 前 6 位即可（改 `mask()` 一处）。**注意后 4 位相同的两个人 maskedId 会撞**，唯一标识始终是 ref。
+2. **展示层是「脱敏」不是「密文」，也不是 ref**。大屏/员工端/玩家端统一显示 `****123`（保留末 3 位）：密文铺到屏上既不可读也会被截图带走，ref 虽然不可逆但跨场次稳定，摆上公屏等于长期身份档案。若合规口径要求「展示密文」，改 `mask()` 一处即可。**注意末 3 位相同的两个人 maskedId 会撞**，唯一标识始终是 ref（因此对账 CSV 仍导出 ref，不用 maskedId）。
 3. **导出不再含原文**。需要「导出即给原文」的场景（比如把名单交回业务方）当前没有接口；要做就单独加一个 `admin` + 写审计 + 二次确认的复原接口，不要在 CSV 里开口子。
 4. **加密不等于「拖库也无所谓」**。攻击者拿到库 + env 就能解密；本方案的作用是把「明文裸奔」变成「必须同时拿到密钥」，密钥与数据分离（secret 平台 / KMS）才是关键。
 5. **`identity` 的 ref 与 `player` 的 ref 必须同一套 pepper**，否则同一个人会被当成两个人。多实例必须共享同一份 env。

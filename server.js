@@ -23,7 +23,7 @@
  *   - 会员号先算盲索引 ref = HMAC-SHA256(pepper, 会员号)（不可逆、确定性），
  *     以 ref 作为玩家唯一 ID：players / identities / 归档表的主键都是它
  *   - 原文以密文存 member_enc（信封加密：RSA 包裹 DEK + AES-256-GCM，版本号写在密文里）
- *   - 对外（接口负载、员工端、大屏、对账 CSV）只出现 ref 与脱敏标签 ****1234
+ *   - 对外只出现脱敏标签 ****123（所有列表/详情/大屏统一规则）；对账 CSV 用 ref 做唯一键
  *   - 实现见 lib/member-id.js；配置与轮换见 docs/member-id-encryption.md
  *
  * 规则模型（奖品 + 特殊数字的版本化）：
@@ -1984,7 +1984,7 @@ async function handleApi(req, res, url) {
 
   /* 二维码识别：内容即会员号，但**不再直接当 ID 用**。
    * 落库与内存一律用 ref = HMAC(pepper, 会员号)（盲索引，不可逆、确定性），
-   * 明文只以密文形式存 member_enc，接口和页面只出现 ref 与脱敏标签 ****1234。
+   * 明文只以密文形式存 member_enc，接口和页面只出现脱敏标签 ****123（4 个星号 + 末 3 位）。
    * 身份按场次隔离：同一会员号在 A 场与 B 场是两个独立玩家（ref 相同、主键含 session_id）。
    * 登记走 store.mutate：两台实例同时扫同一个码，只会建出一个玩家（版本 CAS 保证）。 */
   if (req.method === 'POST' && url.pathname === '/api/scan') {

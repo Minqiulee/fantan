@@ -6,13 +6,13 @@
  *
  *   A. lib/member-id.js 纯函数行为（不需要数据库、不起服务）
  *      - ref 确定性、不可逆、不同会员号不撞
- *      - mask 只露后 4 位
+ *      - mask 只露后 3 位（`****123`）
  *      - seal/open 往返、密文带版本前缀、篡改必失败
  *      - 多版本并存：新写用新版本，旧密文照旧能解；缺旧密钥要明确报错
  *      - 缺密文的行直接报错（不把 ref 当明文再 hash）；ref 与密文不一致也报错
  *   B. 集成：真实 server + Postgres
  *      - 库里 player / identity / round_archive_entry 三张表都没有会员号原文
- *      - 接口负载与对账 CSV 里也没有原文，只有 ref 与 ****1234
+ *      - 接口负载与对账 CSV 里也没有原文，只有 ref 与脱敏标签 ****123
  *      - 轮换：v1 行在 v2 实例上照常读；新写入落 v2；同一会员号跨版本归档不重复计数
  */
 import { describe, it, before, after } from 'node:test';
@@ -69,10 +69,14 @@ describe('会员号加密：算法层', () => {
     assert.notEqual(other.ref(PLAIN), codec.ref(PLAIN));
   });
 
-  it('mask：只露后 4 位，短号全遮', () => {
-    assert.equal(codec.mask(PLAIN), '****7766');
-    assert.equal(codec.mask('1234'), '****');
+  it('mask：只露后 3 位，不足 4 位全遮', () => {
+    assert.equal(codec.mask(PLAIN), '****766');
+    assert.equal(codec.mask('1234'), '****234');
     assert.equal(codec.mask('888'), '****');
+    assert.equal(codec.mask('000'), '****');
+    // 形状固定：4 个星号 + 至多 3 位，列表与详情不会出现两种写法
+    assert.match(codec.mask(PLAIN), /^\*{4}.{3}$/);
+    assert.match(codec.mask('ABCDEFGHIJ'), /^\*{4}.{3}$/);
   });
 
   it('seal/open：往返一致，密文带版本前缀且不含原文', () => {
@@ -111,7 +115,7 @@ describe('会员号加密：算法层', () => {
     const row = codec.decodeRow(codec.ref(PLAIN), enc);
     assert.deepEqual(Object.keys(row).sort(), ['enc', 'id', 'maskedId']);
     assert.equal(row.id, codec.ref(PLAIN));
-    assert.equal(row.maskedId, '****7766');
+    assert.equal(row.maskedId, '****766');
     assert.ok(!JSON.stringify(row).includes(PLAIN));
   });
 
