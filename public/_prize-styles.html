@@ -1,0 +1,415 @@
+<!DOCTYPE html>
+<html lang="zh-HK">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>羊多一點 · 獎品覆蓋層風格稿（03 / 04）</title>
+<style>
+:root{
+  --bd-w: 300px;
+  --gold:#e8c37a; --gold-hi:#f7e2ae; --gold-deep:#a9782c;
+  --cream:#f0e7cd; --muted:#d3b791;
+  --serif:"Songti TC","Songti SC","STSong","Noto Serif CJK TC",serif;
+}
+*{margin:0;padding:0;box-sizing:border-box}
+body{
+  min-height:100vh; padding:38px 46px 60px; color:#f6ead2;
+  font-family:-apple-system,"PingFang HK","PingFang SC","Microsoft JhengHei",sans-serif;
+  background:
+    radial-gradient(1200px 620px at 50% -12%, rgba(255,170,80,.10), transparent 62%),
+    linear-gradient(178deg,#7a1a20 0%,#5c1219 32%,#400b12 66%,#24070c 100%);
+}
+header{display:flex;align-items:flex-end;justify-content:space-between;gap:26px;flex-wrap:wrap;margin-bottom:30px}
+h1{font-family:var(--serif);font-size:25px;font-weight:700;letter-spacing:3px;color:var(--gold-hi)}
+h1 small{display:block;margin-top:8px;font-size:12px;font-weight:400;letter-spacing:1px;color:var(--muted)}
+.ctrl{display:flex;align-items:center;gap:8px;font-size:12px;color:var(--muted)}
+.ctrl button{
+  font:inherit;font-size:12px;padding:6px 13px;border-radius:99px;cursor:pointer;
+  color:#f6ead2;background:rgba(30,6,10,.6);border:1px solid rgba(216,176,112,.4);
+}
+.ctrl button.on{background:linear-gradient(180deg,#f7e2ae,#c9a45e);color:#3a1500;border-color:transparent;font-weight:700}
+
+section{margin-bottom:46px}
+.sec-h{display:flex;align-items:baseline;gap:14px;margin-bottom:20px;padding-bottom:10px;border-bottom:1px solid rgba(216,176,112,.25)}
+.sec-h b{font-family:var(--serif);font-size:17px;letter-spacing:2px;color:var(--gold)}
+.sec-h span{font-size:12px;color:var(--muted);letter-spacing:.5px}
+.grid{display:flex;flex-wrap:wrap;gap:30px}
+
+figure{width:var(--bd-w)}
+.bd{
+  position:relative; width:var(--bd-w); height:var(--bd-w);
+  font-size:calc(var(--bd-w) * .072);
+  border-radius:calc(var(--bd-w) * .028); overflow:hidden;
+  box-shadow:0 20px 44px rgba(0,0,0,.55);
+}
+.bd .pad{position:absolute;inset:0;width:100%;height:100%;display:block}
+
+/* 覆蓋層容器：與 .pc-oe 同構。
+   內縮 7% 是量出來的：牌心從 11.5% 起、鍵區到 92.8% 止，
+   7% 既能蓋滿全部盤面，又剛好讓盤體金框與四角回紋完整露出。 */
+.ov{position:absolute;inset:7%;z-index:6;pointer-events:none}
+
+/* 名牌：按 .pc-top 的线上参数复刻（17.5% / .8% / 65% / 14.2%），
+   不带 z-index，DOM 在覆蓋層之前——线上也是这个层级，所以覆蓋層會压住它 */
+.top{
+  position:absolute;left:17.5%;top:.8%;width:65%;height:14.2%;
+  display:flex;flex-direction:column;justify-content:center;gap:0;padding:.06em .4em;
+  border-radius:.2em;overflow:hidden;
+  background:linear-gradient(180deg,rgba(74,19,23,.97),rgba(28,7,10,.98));
+  border:1px solid rgba(216,176,112,.5);
+  box-shadow:inset 0 .06em 0 rgba(255,214,140,.12), 0 .1em .22em rgba(0,0,0,.6);
+}
+.bd.d4 .top{z-index:7}
+.top .tl{display:flex;align-items:center;gap:.3em;line-height:1.15}
+.top .dt{width:.34em;height:.34em;border-radius:50%;flex:none;background:#5ad07f;box-shadow:0 0 0 1px rgba(0,0,0,.4)}
+.top .tl b{
+  flex:1;min-width:0;font-size:.78em;font-weight:800;color:#f6e8c9;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+}
+.top .tl em{
+  flex:none;font-size:.48em;font-weight:700;font-style:normal;padding:.08em .34em;border-radius:2px;
+  color:#2f1400;background:linear-gradient(180deg,#f7e2ae,#a9782c);
+}
+.top .ts{
+  font-size:.52em;line-height:1.28;letter-spacing:.08em;color:var(--muted);
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis;padding-left:.66em;
+}
+
+
+.nm{
+  font-family:var(--serif);font-weight:700;line-height:1.15;
+  white-space:nowrap;letter-spacing:.1em;text-indent:.1em;color:var(--gold-hi);
+}
+.st{
+  font-size:.62em;letter-spacing:.24em;text-indent:.24em;line-height:1.2;
+  color:var(--muted);white-space:nowrap;
+}
+
+/* ---------- 3A 垂幕 · 金流蘇 ---------- */
+.v3a{
+  position:absolute;left:0;right:0;top:-8%;height:109%;
+  display:flex;flex-direction:column;align-items:center;justify-content:center;gap:.34em;
+  background:
+    repeating-linear-gradient(90deg, rgba(255,220,180,.028) 0 1px, transparent 1px 6px),
+    linear-gradient(180deg,#52131d 0%,#3b0b14 42%,#2a060c 100%);
+  box-shadow:inset 0 -.55em 1em rgba(0,0,0,.5), inset 0 .3em .7em rgba(255,190,150,.06);
+}
+.v3a .nm{font-size:1.62em}
+.v3a .rule{width:2.8em;height:1px;background:linear-gradient(90deg,transparent,var(--gold),transparent)}
+.v3a .fr{
+  position:absolute;left:0;right:0;bottom:0;height:.3em;
+  background:linear-gradient(180deg,#e8c37a,#a9782c);
+  box-shadow:0 -.14em .34em rgba(0,0,0,.55);
+}
+.v3a .fr::after{
+  content:"";position:absolute;left:0;right:0;top:100%;height:.34em;
+  background:repeating-linear-gradient(90deg,#c9a45e 0 .1em,transparent .1em .23em);
+}
+
+/* ---------- 3B 織錦 · 金線繡 ----------
+   唯一露出名牌的一版：布從名牌下沿（盤面 15.2%）起垂，
+   上面那條拱形名牌連同會員號 / 狀態整條留著，靠一道金桿把幕頭收邊。
+   牌面（15.8% 起）與鍵區（92.8% 止）仍然全蓋。 */
+.v3b{
+  position:absolute;left:0;right:0;top:9.5%;height:91.6%;
+  display:flex;flex-direction:column;align-items:center;justify-content:center;gap:.3em;
+  background:
+    repeating-linear-gradient(90deg, rgba(255,220,180,.035) 0 1px, transparent 1px 4px),
+    repeating-linear-gradient(0deg, rgba(255,220,180,.028) 0 1px, transparent 1px 4px),
+    linear-gradient(180deg,#4a1019 0%,#3a0a12 50%,#2b060d 100%);
+  border-bottom:1px solid rgba(232,195,122,.16);
+  box-shadow:0 -.18em .4em rgba(0,0,0,.5);
+}
+.v3b::before{content:"";position:absolute;inset:.62em .34em .34em;border:1px solid rgba(232,195,122,.34)}
+.v3b::after{content:"";position:absolute;inset:.8em .5em .5em;border:1px solid rgba(232,195,122,.14)}
+/* 幕頭金桿：壓在布的上沿、貼著名牌底邊，兩端各一顆桿頭 */
+.v3b .rod{
+  position:absolute;left:-.1em;right:-.1em;top:-.09em;height:.24em;border-radius:99px;
+  background:linear-gradient(180deg,#f7e2ae 0%,#c9a45e 58%,#8a6224 100%);
+  box-shadow:0 .08em .2em rgba(0,0,0,.6), inset 0 .04em 0 rgba(255,245,215,.5);
+}
+.v3b .rod::before,.v3b .rod::after{
+  content:"";position:absolute;top:50%;width:.4em;height:.4em;margin-top:-.2em;border-radius:50%;
+  background:radial-gradient(circle at 34% 30%,#f7e2ae,#a9782c);
+  box-shadow:0 .04em .12em rgba(0,0,0,.55);
+}
+.v3b .rod::before{left:-.18em}
+.v3b .rod::after{right:-.18em}
+.v3b .nm{font-size:1.5em;letter-spacing:.22em;text-indent:.22em;color:#f7e2ae}
+.v3b .st{letter-spacing:.3em;text-indent:.3em}
+.v3b .cord{
+  position:absolute;left:0;right:0;bottom:0;height:.38em;
+  background:linear-gradient(180deg,#c9a45e,#8a6224);
+}
+.v3b .cord::before,.v3b .cord::after{
+  content:"";position:absolute;bottom:-1em;width:.16em;height:1em;border-radius:0 0 50% 50%;
+  background:linear-gradient(180deg,#c9a45e,#8a6224);
+}
+.v3b .cord::before{left:.72em}
+.v3b .cord::after{right:.72em}
+
+/* ---------- 3C 封蠟 · 落印 ---------- */
+.v3c{
+  position:absolute;left:0;right:0;top:-6%;height:107%;
+  display:flex;flex-direction:column;align-items:center;justify-content:center;gap:.3em;
+  background:
+    repeating-linear-gradient(90deg, rgba(255,220,180,.02) 0 1px, transparent 1px 7px),
+    linear-gradient(180deg,#3a0a12 0%,#28060b 62%,#1b0408 100%);
+  box-shadow:inset 0 -.6em 1em rgba(0,0,0,.6);
+}
+.v3c .nm{font-size:1.52em}
+.v3c .seal{
+  position:absolute;left:50%;bottom:-.28em;transform:translateX(-50%) rotate(-7deg);
+  width:2.15em;height:2.15em;border-radius:50%;
+  display:flex;align-items:center;justify-content:center;
+  font-family:var(--serif);font-size:1em;font-weight:700;color:#f8e2cf;
+  background:radial-gradient(circle at 34% 28%,#b4322f 0%,#82201d 58%,#59100f 100%);
+  box-shadow:0 .14em .34em rgba(0,0,0,.66), inset 0 0 0 .09em rgba(255,200,180,.28),
+             inset 0 -.1em .2em rgba(0,0,0,.4);
+}
+.v3c .seal b{font-size:.86em;letter-spacing:0;line-height:1}
+
+/* ---------- 4A 雙線金框 ---------- */
+.v4a{
+  position:absolute;inset:0;
+  display:flex;flex-direction:column;align-items:center;justify-content:center;gap:.4em;
+  background:linear-gradient(180deg,#1c0f08,#140a05);
+  border:1px solid rgba(201,164,94,.85);
+}
+.v4a::before{content:"";position:absolute;inset:.28em;border:1px solid rgba(111,82,39,.95)}
+.v4a .nm{font-size:1.7em;letter-spacing:.06em;text-indent:.06em;color:#f0e2c0}
+.v4a .st{color:#c9a45e}
+
+/* ---------- 4B 四角角標 ---------- */
+.v4b{
+  position:absolute;inset:0;
+  display:flex;flex-direction:column;align-items:center;justify-content:center;gap:.42em;
+  background:linear-gradient(180deg,#120a06,#0c0604);
+}
+.v4b .nm{font-size:1.9em;letter-spacing:.04em;text-indent:.04em;color:#f6e7c4}
+.v4b .st{color:#b9905a;letter-spacing:.32em;text-indent:.32em}
+.v4b .ck{position:absolute;width:1em;height:1em;border:1.5px solid rgba(232,195,122,.9)}
+.v4b .ck.tl{left:.34em;top:.34em;border-right:0;border-bottom:0}
+.v4b .ck.tr{right:.34em;top:.34em;border-left:0;border-bottom:0}
+.v4b .ck.bl{left:.34em;bottom:.34em;border-right:0;border-top:0}
+.v4b .ck.br{right:.34em;bottom:.34em;border-left:0;border-top:0}
+
+/* ---------- 4C 銅牌 · 鉚釘 ---------- */
+.v4c{
+  position:absolute;inset:0;
+  display:flex;flex-direction:column;align-items:center;justify-content:center;gap:.32em;
+  background:linear-gradient(180deg,#3d2314 0%,#2b180d 55%,#20110a 100%);
+  border:1px solid #6b4a26;
+  box-shadow:inset 0 0 .9em rgba(0,0,0,.6);
+}
+.v4c .bar{
+  position:absolute;left:0;right:0;bottom:0;height:.8em;
+  display:flex;align-items:center;justify-content:space-around;padding:0 16%;
+  background:linear-gradient(180deg,#5d3b1f,#3a2114);
+  border-top:1px solid rgba(0,0,0,.55);
+}
+.v4c .bar i{
+  width:.28em;height:.28em;border-radius:50%;
+  background:radial-gradient(circle at 34% 30%,#f2dcae,#8a6224);
+  box-shadow:inset 0 0 0 1px rgba(0,0,0,.45);
+}
+.v4c .nm{
+  font-size:1.62em;letter-spacing:.08em;text-indent:.08em;color:#edcf96;
+  text-shadow:0 1px 0 rgba(255,222,175,.16), 0 -1px 1px rgba(0,0,0,.8);
+}
+.v4c .st{color:#c6a273;letter-spacing:.28em;text-indent:.28em}
+
+figcaption{margin-top:12px}
+figcaption b{
+  display:block;font-family:var(--serif);font-size:13px;font-weight:700;
+  letter-spacing:1.5px;color:var(--gold);
+}
+figcaption span{
+  display:block;margin-top:4px;font-size:11.5px;line-height:1.55;color:var(--muted);
+}
+.note{
+  margin-top:6px;padding:14px 18px;border-left:2px solid rgba(216,176,112,.5);
+  font-size:12px;line-height:1.85;color:var(--muted);
+  background:rgba(20,5,9,.4);
+}
+.note b{color:var(--gold);font-weight:700}
+</style>
+</head>
+<body>
+
+<header>
+  <h1>獎品覆蓋層 · 風格稿
+    <small>03 絲絨揭幕 / 04 金箔銘牌 · 各三變體 · 貼真實 pad.webp</small>
+  </h1>
+  <div class="ctrl">
+    <span>盤寬</span>
+    <button data-w="300" class="on">300px</button>
+    <button data-w="190">190px</button>
+    <button data-w="152">152px（12 席實尺）</button>
+  </div>
+</header>
+
+<section>
+  <div class="sec-h">
+    <b>03 絲絨揭幕</b>
+    <span>布自盤頂垂下，蓋住兩塊牌面與 8 個鍵位，只露盤沿金框；下擺決定風格</span>
+  </div>
+  <div class="grid">
+
+    <figure>
+      <div class="bd">
+        <img class="pad" src="assets/pad.webp" alt="">
+        <div class="top">
+          <div class="tl"><i class="dt"></i><b>A1**49</b><em>老玩家</em></div>
+          <div class="ts">已選擇 · 單 · 3 羊</div>
+        </div>
+        <div class="ov">
+          <div class="v3a">
+            <div class="nm">羊奶皂</div>
+            <i class="rule"></i>
+            <div class="st">第 3 席</div>
+            <i class="fr"></i>
+          </div>
+        </div>
+      </div>
+      <figcaption>
+        <b>3A 垂幕 · 金流蘇</b>
+        <span>標準版。布面帶極淡豎織紋，下擺一道金流蘇壓在盤沿上</span>
+      </figcaption>
+    </figure>
+
+    <figure>
+      <div class="bd">
+        <img class="pad" src="assets/pad.webp" alt="">
+        <div class="top">
+          <div class="tl"><i class="dt"></i><b>A1**49</b><em>老玩家</em></div>
+          <div class="ts">已選擇 · 單 · 3 羊</div>
+        </div>
+        <div class="ov">
+          <div class="v3b">
+            <i class="rod"></i>
+            <div class="nm">羊奶皂</div>
+            <div class="st">第 3 席</div>
+            <i class="cord"></i>
+          </div>
+        </div>
+      </div>
+      <figcaption>
+        <b>3B 織錦 · 金線繡</b>
+        <span>唯一露出名牌的一版：幕頭收到會員號下沿，金桿壓邊；雙道金線內框 + 繩結垂墜</span>
+      </figcaption>
+    </figure>
+
+    <figure>
+      <div class="bd">
+        <img class="pad" src="assets/pad.webp" alt="">
+        <div class="top">
+          <div class="tl"><i class="dt"></i><b>A1**49</b><em>老玩家</em></div>
+          <div class="ts">已選擇 · 單 · 3 羊</div>
+        </div>
+        <div class="ov">
+          <div class="v3c">
+            <div class="nm">羊奶皂</div>
+            <div class="st">本局所得</div>
+            <div class="seal"><b>3</b></div>
+          </div>
+        </div>
+      </div>
+      <figcaption>
+        <b>3C 封蠟 · 落印</b>
+        <span>布面只留獎名，座位號壓進火漆印、鈴在盤沿正中</span>
+      </figcaption>
+    </figure>
+
+  </div>
+</section>
+
+<section>
+  <div class="sec-h">
+    <b>04 金箔銘牌</b>
+    <span>整面暗底不透明，字最大；差異在邊框處理與訊息分層</span>
+  </div>
+  <div class="grid">
+
+    <figure>
+      <div class="bd d4">
+        <img class="pad" src="assets/pad.webp" alt="">
+        <div class="top">
+          <div class="tl"><i class="dt"></i><b>A1**49</b><em>老玩家</em></div>
+          <div class="ts">已選擇 · 單 · 3 羊</div>
+        </div>
+        <div class="ov">
+          <div class="v4a">
+            <div class="nm">羊奶皂</div>
+            <div class="st">第 3 席</div>
+          </div>
+        </div>
+      </div>
+      <figcaption>
+        <b>4A 雙線金框</b>
+        <span>標準版。內外兩道金線，盤體金框成為第三道外框</span>
+      </figcaption>
+    </figure>
+
+    <figure>
+      <div class="bd d4">
+        <img class="pad" src="assets/pad.webp" alt="">
+        <div class="top">
+          <div class="tl"><i class="dt"></i><b>A1**49</b><em>老玩家</em></div>
+          <div class="ts">已選擇 · 單 · 3 羊</div>
+        </div>
+        <div class="ov">
+          <div class="v4b">
+            <i class="ck tl"></i><i class="ck tr"></i><i class="ck bl"></i><i class="ck br"></i>
+            <div class="nm">羊奶皂</div>
+            <div class="st">第 3 席</div>
+          </div>
+        </div>
+      </div>
+      <figcaption>
+        <b>4B 四角角標</b>
+        <span>去掉整圈框，只留四角 L 形角標，字最大、留白最多</span>
+      </figcaption>
+    </figure>
+
+    <figure>
+      <div class="bd d4">
+        <img class="pad" src="assets/pad.webp" alt="">
+        <div class="top">
+          <div class="tl"><i class="dt"></i><b>A1**49</b><em>老玩家</em></div>
+          <div class="ts">已選擇 · 單 · 3 羊</div>
+        </div>
+        <div class="ov">
+          <div class="v4c">
+            <div class="bar"><i></i><i></i><i></i></div>
+            <div class="nm">羊奶皂</div>
+            <div class="st">第 3 席</div>
+          </div>
+        </div>
+      </div>
+      <figcaption>
+        <b>4C 銅牌 · 鉚釘</b>
+        <span>暖棕銅面 + 頂部三顆鉚釘，刻字帶凹痕陰影，像釘在盤上的實物獎牌</span>
+      </figcaption>
+    </figure>
+
+  </div>
+</section>
+
+<div class="note">
+  <b>共用約束</b>：覆蓋層是 <b>.pc-oe</b> 的直接子節點，絕對定位 + 百分比 inset <b>7%</b>（量出來的：牌心從 11.5% 起、鍵區到 92.8% 止，7% 剛好蓋滿全部盤面又讓出金框），不碰 .pc-pad 與 .pc-oe 自身樣式，跟隨 --sw 縮放與父級旋轉。3B 的布從盤面 15.2% 起垂，是唯一露出名牌（會員號 / 狀態）的變體。<br>
+  <b>小盤面警告</b>：切到 152px 可以看到——三套 03 的布面文字與 04A/4C 的兩行字都會開始吃力，<b>4B 因為只有一行大字最抗縮</b>。盤寬 ≤175px 時建議砍掉座位號那一行，靠盤面上方的 .seat-tag 認人。
+</div>
+
+<script>
+document.querySelectorAll('.ctrl button').forEach(function (b) {
+  b.addEventListener('click', function () {
+    document.querySelectorAll('.ctrl button').forEach(function (x) { x.classList.remove('on'); });
+    b.classList.add('on');
+    document.documentElement.style.setProperty('--bd-w', b.dataset.w + 'px');
+  });
+});
+</script>
+
+</body>
+</html>

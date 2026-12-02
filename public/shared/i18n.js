@@ -133,6 +133,7 @@
       bs_unauthorized: '大屏需要工作人员权限',
       bs_expired: '会话已失效，请重新输入密码',
       bs_hit: '命中',
+      bs_prizeBonus: '全员加奖',
       bs_langSwitch: '切换到{lang}',
 
       connLost: '⚠ 连接中断，正在重试…',
@@ -565,6 +566,7 @@
       bs_unauthorized: '大屏需要工作人員權限',
       bs_expired: '會話已失效，請重新輸入密碼',
       bs_hit: '命中',
+      bs_prizeBonus: '全員加獎',
       bs_langSwitch: '切換到{lang}',
 
       connLost: '⚠ 連接中斷，正在重試…',
@@ -997,6 +999,7 @@
       bs_unauthorized: 'The board requires staff access',
       bs_expired: 'Session expired, please enter the password again',
       bs_hit: 'Hit',
+      bs_prizeBonus: 'Bonus for all',
       bs_langSwitch: 'Switch to {lang}',
 
       connLost: '⚠ Connection lost, retrying…',
