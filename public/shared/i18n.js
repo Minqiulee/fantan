@@ -134,8 +134,6 @@
       bs_expired: '会话已失效，请重新输入密码',
       bs_hit: '命中',
       bs_langSwitch: '切换到{lang}',
-      /* 大屏座位上的奖品覆盖层：档位名复用玩家端的 p_prizeTier*，这里只补加奖标记 */
-      bs_bonusPrize: '全员额外奖励',
 
       connLost: '⚠ 连接中断，正在重试…',
       logout: '退出登录',
@@ -568,8 +566,6 @@
       bs_expired: '會話已失效，請重新輸入密碼',
       bs_hit: '命中',
       bs_langSwitch: '切換到{lang}',
-      /* 大屏座位上的獎品覆蓋層：檔位名沿用玩家端的 p_prizeTier*，這裡只補加獎標記 */
-      bs_bonusPrize: '全員額外獎勵',
 
       connLost: '⚠ 連接中斷，正在重試…',
       logout: '退出登入',
@@ -1001,7 +997,6 @@
       bs_unauthorized: 'The board requires staff access',
       bs_expired: 'Session expired, please enter the password again',
       bs_hit: 'Hit',
-      bs_bonusPrize: 'Bonus prize for everyone',
       bs_langSwitch: 'Switch to {lang}',
 
       connLost: '⚠ Connection lost, retrying…',

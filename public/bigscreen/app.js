@@ -564,7 +564,7 @@
 
     return {
       el: el,
-      refs: { pad: pad, top: top, id: idEl, vet: vet, st: st, oe: oeRefs, cells: cellRefs, prize: null },
+      refs: { pad: pad, top: top, id: idEl, vet: vet, st: st, oe: oeRefs, cells: cellRefs },
       sig: '', locked: false, submitted: false
     };
   }
@@ -572,7 +572,6 @@
   /** 空席 = 一张没人动过的盘：整块压暗，不留姓名/状态/提示
    *  （牌面那两行「单数羊/双数羊」和键位上的单位仍要跟着语言走——空席也在盘面上摆着） */
   function paintEmpty(card) {
-    clearPrize(card);                                  // 人走了就不再替他挂着奖品
     card.el.setAttribute('data-state', 'empty');
     card.refs.top.style.display = 'none';
     card.refs.id.textContent = '';
@@ -595,136 +594,6 @@
     card.sig = '';
     card.locked = false;
     card.submitted = false;
-  }
-
-  /* ---------- 奖品覆盖层：一局开奖后压在该座位自己的盘面上 ----------
-   * 对着示意图做：一张深红烫金卡盖在盘面下半（1–8 键区）上，露出上方两块单双牌面，
-   * 卡身随盘面同角度、再向内侧微倾——像从桌面推过来的一张奖券。
-   *
-   * 什么时候压、什么时候撤（这是本段的全部契约）：
-   *   - 压：本轮**已开奖**（locked + number 有值）且这位玩家**已确认**提交 → 开奖那一刻落下；
-   *   - 保持：之后的重连补发 / 断线重连 / 切语言重绘都按同一份快照重算，卡还在原处，
-   *           不会被 diff 跳过而闪掉，也不会重复播动画；
-   *   - 撤：员工开下一轮（/api/reset）→ round 变、number 清空、players 清空，
-   *           走 applyState 的「新一轮」分支 paintEmpty → clearPrize；人离席、切场次、
-   *           场次关闭同样走 paintEmpty / resetBoard 清层。所以下一局开始后不会残留上一局的奖品。
-   *
-   * 档位判定与玩家端同一套口径（单双、数字是两次独立猜测，四种组合互斥）：
-   *   both 都中 / number 只中数字 / oddeven 只中单双 / miss 都没中。
-   * 文案取本场次**锁定版本**的 prizes[tier]（三语对象，按当前语言取，缺语言按固定顺序回退）。
-   */
-  var PRIZE_TIER_LABEL = {
-    both: 'p_prizeTierBoth',
-    number: 'p_prizeTierNumber',
-    oddeven: 'p_prizeTierOddeven',
-    miss: 'p_prizeTierMiss'
-  };
-  // 回退顺序：当前语言 → 简 → 繁 → 英。大屏只有简繁，但奖品可能是管理员用英文条目配的
-  var PRIZE_TEXT_LOCALES = ['zh-CN', 'zh-HK', 'en-US'];
-
-  /** 三语奖品字段 → 当前语言的一条文案（空串表示这一条确实没配） */
-  function prizeText(field) {
-    if (!field) return '';
-    if (typeof field === 'string') return String(field).trim();   // 旧版单语数据
-    var order = [window.I18N.getLocale()].concat(PRIZE_TEXT_LOCALES);
-    for (var i = 0; i < order.length; i++) {
-      var v = field[order[i]];
-      if (v != null && String(v).trim()) return String(v).trim();
-    }
-    return '';
-  }
-
-  /** 这个座位这一局该压什么。null = 不压（没开奖 / 没确认 / 这一档没奖品）。 */
-  function prizeOf(p, d) {
-    if (!d || !d.locked || d.number == null || !p || !p.submitted) return null;
-    var n = Number(d.number);
-    var oe = (p.oe === '单' || p.oe === '双') ? p.oe : null;
-    var num = (p.num == null || p.num === '') ? null : Number(p.num);
-    var oeHit = oe !== null && oe === (n % 2 === 1 ? '单' : '双');
-    var numHit = num !== null && num === n;
-    var tier = numHit ? (oeHit ? 'both' : 'number') : (oeHit ? 'oddeven' : 'miss');
-
-    var cfg = (d.prizes && d.prizes[tier]) || null;
-    var title = prizeText(cfg && cfg.title);
-    var desc = prizeText(cfg && cfg.desc);
-    var bonus = d.bonus || {};
-    var bonusTitle = bonus.triggered ? (prizeText(bonus.title) || t('bs_bonusPrize')) : '';
-
-    if (!title) {
-      if (bonusTitle) {          // 只触发了加奖：这份加奖就是这张卡的主角，不另起一行
-        title = bonusTitle;
-        bonusTitle = '';
-      } else if (tier !== 'miss') {
-        title = t(PRIZE_TIER_LABEL[tier]);   // 有奖但没配文案：拿档位名兜底，屏上总得有个说法
-      } else {
-        return null;             // 没中又没配安慰奖：不压卡（没奖品不该占屏）
-      }
-    }
-    return {
-      tier: tier,
-      label: t(PRIZE_TIER_LABEL[tier]),
-      title: title,
-      desc: desc,
-      bonus: bonusTitle
-    };
-  }
-
-  /** 奖品卡的骨架：档位小字 → 奖品名 → 说明 →（加奖）。
-   *  四行封顶：这张卡只有盘面下半那么高，多一行就得压字；品牌已经在大屏顶栏上，
-   *  不必在每张卡上重复一遍。 */
-  function buildPrize() {
-    var root = document.createElement('div');
-    root.className = 'pc-prize';
-    var mk = function (cls) {
-      var s = document.createElement('span');
-      s.className = cls;
-      root.appendChild(s);
-      return s;
-    };
-    return {
-      root: root,
-      tier: mk('pz-tier'),
-      title: mk('pz-title'),
-      desc: mk('pz-desc'),
-      bonus: mk('pz-bonus')
-    };
-  }
-
-  /**
-   * 把奖品层画到座位上（prizeOf 返回 null 就撤层）。
-   * 只在**首次落卡**时加 .deal 播一次动画：其余情况（切语言、断线补发）原地更新文案，
-   * 不重播——否则现场每来一帧快照整桌的卡都要跳一下。
-   */
-  function paintPrize(card, p, d) {
-    var m = prizeOf(p, d);
-    if (!m) { clearPrize(card); return; }
-
-    var el = card.refs.prize;
-    if (!el) {
-      el = buildPrize();
-      card.refs.prize = el;
-      card.el.appendChild(el.root);
-      el.root.classList.add('deal');
-    }
-    el.root.setAttribute('data-tier', m.tier);
-    el.tier.textContent = m.label;
-    el.title.textContent = m.title;
-    // 字号三档（0 正常 / 1 偏长 / 2 很长）：长名字整体缩小，而不是截成「$100 淨…」
-    el.title.setAttribute('data-long', m.title.length > 10 ? '2' : (m.title.length > 6 ? '1' : '0'));
-    el.desc.textContent = m.desc;
-    el.desc.classList.toggle('off', !m.desc);
-    el.bonus.textContent = m.bonus;
-    el.bonus.classList.toggle('off', !m.bonus);
-    card.el.setAttribute('data-prize', '1');
-  }
-
-  /** 撤层并复位标记：座位回到开奖前的界面状态（空席 / 新一轮 / 切场次都走这里） */
-  function clearPrize(card) {
-    if (card.refs.prize) {
-      card.refs.prize.root.remove();
-      card.refs.prize = null;
-    }
-    if (card.el.getAttribute('data-prize') !== '0') card.el.setAttribute('data-prize', '0');
   }
 
   function makeSeat(no) {
@@ -805,10 +674,6 @@
       : p.submitted ? 'bs_statePicked'
       : p.status === 'draft' ? 'bs_stateDraft'
       : 'bs_stateUnpicked');
-
-    // 奖品覆盖层：开奖后压在盘面上，未开奖/未确认时这一句就是撤层（两者共用同一个入口，
-    // 所以「本局奖品」与「席位」永远一一对应，不会出现张冠李戴的残留）
-    paintPrize(card, p, d);
 
     card.sig = sigOf(p);
     card.locked = !!(d && d.locked);
@@ -1110,71 +975,6 @@
     });
   }
 
-  /* ---------- 预览：?demo=prize ----------
-   * 只给设计核对 / 现场彩排用：完全不联网，铺一份「刚开奖」的假快照，让奖品覆盖层
-   * 和「开下一轮就清层」两件事能离线看效果（点右下角 DEMO 标切换两种状态）。
-   * 必须带这个参数才生效，正常大屏一律走下面的真实数据流。 */
-  function runPrizeDemo() {
-    var loc = function (cn, hk) { return { 'zh-CN': cn, 'zh-HK': hk, 'en-US': cn }; };
-    var nos = [1, 2, 3, 5, 6, 8];
-    var picks = [
-      { no: 1, maskedId: '****102', oe: '双', num: 8 },   // 都中
-      { no: 2, maskedId: '****358', oe: '单', num: 3 },   // 都没中（配了安慰奖）
-      { no: 3, maskedId: '****640', oe: '双', num: 5 },   // 只中单双
-      { no: 5, maskedId: '****017', oe: '单', num: 8 },   // 只中数字
-      { no: 8, maskedId: '****226', oe: '双', num: 6 }    // 只中单双
-    ];
-    var players = picks.map(function (p) {
-      return {
-        id: 'demo' + p.no, maskedId: p.maskedId, seatNo: p.no,
-        status: 'submitted', oe: p.oe, num: p.num,
-        oddEven: p.oe, number: p.num, submitted: true, isVeteran: p.no % 2 === 0
-      };
-    });
-    var base = {
-      ok: true, view: 'bigscreen',
-      session: { id: 'demo', name: 'DEMO · 開獎後', status: 'open' },
-      seatCount: nos.length,
-      seats: nos.map(function (no) { return { no: no, occupied: no !== 6 }; }),
-      prizes: {
-        both: { title: loc('净値 $100', '淨值 $100'), desc: loc('加送 $500 购物券', '加送 $500 購物券') },
-        number: { title: loc('净値 $50', '淨值 $50'), desc: loc('凭大屏到前台领取', '憑大屏到前台領取') },
-        oddeven: { title: loc('$100 电子券', '$100 電子券'), desc: loc('当日有效', '當日有效') },
-        miss: { title: loc('纪念品一份', '紀念品一份'), desc: loc('', '') }
-      },
-      bonus: {
-        number: null,
-        title: loc('$50 电子券', '$50 電子券'),
-        desc: loc('', ''),
-        triggered: false
-      },
-      counts: { total: players.length, submitted: players.length }
-    };
-
-    // 开奖态：第 3 轮、开奖数字 8、五个座位各拿一份，第 6 号席位空着（空席不压卡）
-    var dealt = Object.assign({}, base, { version: 3, round: 3, locked: true, number: 8, players: players });
-    // 下一轮：轮次 +1、清空玩家与开奖数字 —— 与 /api/reset 落库后的快照同形
-    var fresh = Object.assign({}, base, {
-      version: 4, round: 4, locked: false, number: undefined, players: [],
-      seats: nos.map(function (no) { return { no: no, occupied: false }; }),
-      counts: { total: 0, submitted: 0 }
-    });
-
-    var isDealt = true;
-    var badge = document.createElement('button');
-    badge.type = 'button';
-    badge.className = 'demo-badge';
-    document.querySelector('.board').appendChild(badge);
-
-    function paint() {
-      applyState(isDealt ? dealt : fresh, true);
-      $('sessName').textContent = 'DEMO · ' + (isDealt ? '開獎後（獎品覆蓋）' : '新一輪（已清層）');
-      badge.textContent = isDealt ? 'DEMO ▸ 開下一輪' : 'DEMO ▸ 回到開獎態';
-    }
-    badge.addEventListener('click', function () { isDealt = !isDealt; paint(); });
-    paint();
-  }
-
   /* ---------- 启动（公开：打开即连，不弹登录） ---------- */
   function bootstrap() {
     var q = {};
@@ -1182,9 +982,7 @@
       var sp = new URLSearchParams(location.search);
       q.token = sp.get('token') || '';
       q.sid = sp.get('sid') || '';
-      q.demo = sp.get('demo') || '';
-    } catch (e) { q.token = ''; q.sid = ''; q.demo = ''; }
-    if (q.demo) { runPrizeDemo(); return; }
+    } catch (e) { q.token = ''; q.sid = ''; }
 
     // 从工作人员端跳转过来会带 token：只存本地并立刻从地址栏抹掉（避免留在历史记录里）
     if (q.token) {
