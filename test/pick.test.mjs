@@ -262,7 +262,7 @@ test('实例重启：草稿丢失，客户端用更大 seq 重发即恢复（最
   assert.equal(m3.num, 7);
 });
 
-test('数字范围 0–9：两端都收，越界与缺失一律拒绝（0 不算「没填」）', async () => {
+test('数字范围 0–9：两端都收，越界拒绝；缺失视为「只选单双」（0 不算「没填」）', async () => {
   // 上一轮留着 M3 的草稿，先开新一轮清空，避免干扰
   const r = await api.post('/api/reset', { token, sid });
   assert.equal(r.status, 200);
@@ -284,12 +284,28 @@ test('数字范围 0–9：两端都收，越界与缺失一律拒绝（0 不算
   bs = await board();
   assert.equal(bs.body.players.find((p) => p.id === memberRef('M5')).num, 9);
 
-  // 越界 / 非整数 / 缺失（含 null，不能被 Number(null)=0 蒙过去）
-  for (const bad of [10, -1, 3.5, '3x', null, '', undefined, true]) {
+  // 越界 / 非整数 / 类型错误：一律拒绝
+  for (const bad of [10, -1, 3.5, '3x', true]) {
     const x = await pick('M4', '双', bad, 2);
     assert.equal(x.status, 400, '应拒绝 ' + JSON.stringify(bad));
     assert.equal(x.body.code, 'pick_invalid');
   }
+
+  // 数字缺失（null / 空串 / undefined）= 「只选单双」的部分选择：草稿接受，num 记 null。
+  // 这是倒计时改造后的新契约：两项可以只选一项，开奖时没选的那项按未中处理。
+  let seqMissing = 2;
+  for (const missing of [null, '', undefined]) {
+    seqMissing += 1;
+    const x = await pick('M4', '双', missing, seqMissing);
+    assert.equal(x.status, 200, '部分选择应被接受 ' + JSON.stringify(missing));
+    assert.equal(x.body.draft.num, null);
+  }
+  // 两项都不给 = 没有内容可上报，仍然拒绝
+  const empty = await api.put('/api/pick', {
+    sid, ut, pid: memberRef('M4'), oddEven: null, number: null, seq: 99
+  });
+  assert.equal(empty.status, 400);
+  assert.equal(empty.body.code, 'pick_incomplete');
 
   // 提交也走同一套校验：0 能落库
   const sub0 = await submit('M4', '双', 0, 'idem-key-zero0001');

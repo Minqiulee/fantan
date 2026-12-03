@@ -26,6 +26,7 @@ const ALL_FILES = [
   'test/archive-failure.test.mjs',
   'test/multi-instance.test.mjs',
   'test/pick.test.mjs',
+  'test/bet-timer.test.mjs',
   'test/prize.test.mjs',
   'test/bonus.test.mjs',
   'test/rule-version.test.mjs',

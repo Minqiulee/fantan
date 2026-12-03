@@ -22,17 +22,19 @@
  *   npm test                          # 全部，包含本文件（缺 Playwright 时自动跳过）
  *   npm run test:scan                 # 只跑本文件（自带临时数据库）
  *
- * 另有一份人工验证记录：仓库根目录那张「測試二維碼」图片不是可解码的二维码
- * （格式信息两份互相矛盾、固定暗模块缺失），任何扫码器都读不出来；本测试用
- * 程序编码的等价二维码，不依赖那张图。
+ * 关于「用哪张码」：
+ *   本测试用 qrcode-generator 现场生成矩阵，不依赖任何图片文件。仓库根目录那张
+ *   「測試二維碼」实测编码内容是 6669816（version 1 / EC=H / mask=4，其中 22 个模块
+ *   被中心金色 Logo 与 JPEG 压缩破坏，靠 H 级纠错仍可读），但它是 555px 的位图，
+ *   html5-qrcode 的取景解码路径要把它放大到约 2 倍才认得出来 —— 拿它当夹具会让
+ *   测试变得依赖分辨率这个与业务无关的变量，所以这里用生成的矩阵。
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import path from 'node:path';
 import { createRequire } from 'node:module';
 import qrcode from 'qrcode-generator';
 import {
-  ROOT, startServer, makeClient, resetSchema, ADMIN_USERNAME, ADMIN_PASSWORD
+  startServer, makeClient, resetSchema, ADMIN_USERNAME, ADMIN_PASSWORD
 } from './helpers.mjs';
 
 const require = createRequire(import.meta.url);

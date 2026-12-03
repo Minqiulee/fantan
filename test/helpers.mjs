@@ -122,6 +122,10 @@ export async function startServer({ port, databaseUrl: dbUrl = databaseUrl(), en
       ADMIN_PASSWORD,
       PLAYER_SESSION_PASSWORD: PLAYER_PASSWORD,
       ARCHIVE_TZ_OFFSET_MIN: '480',
+      // 下注倒计时默认拉到 10 分钟：绝大多数用例验证的是草稿/提交/归档语义，
+      // 不希望「到点自动提交」的定时器在测试跑到一半时插手。
+      // 需要验证倒计时的用例自己传短窗口（见 bet-timer.test.mjs）。
+      BET_WINDOW_MS: '600000',
       ...MEMBER_ENV,
       ...env
     },
