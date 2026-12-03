@@ -1020,6 +1020,26 @@
 
   /* ---------- 相机扫码 ---------- */
   var DEFAULT_FACING = 'user';  // 默认前置摄像头（扫自己手上的二维码）
+
+  /**
+   * 扫描区边长占取景框的比例。**必须与页面上画的金框一致**：
+   * `.stage-frame` 的 viewBox 是 0 0 100 100、四角描在 9 / 91，即占 82%。
+   * 早先写的是 0.7 —— 金框与 91 之间那一段「看得见但扫不到」：实测把码移到
+   * 画面 88% 位置就永远识别不了，用户却以为自己对准了。
+   */
+  var QRBOX_PCT = 0.82;
+
+  /**
+   * 只让解码器找二维码。默认走 MultiFormatReader，会把条形码 / Aztec / PDF417
+   * 全试一遍 —— 既慢（每帧多几轮特征检测），又平白多出误读的可能。
+   * 库没导出这个枚举时退回默认行为（不传该字段）。
+   */
+  var QR_FORMATS = (typeof Html5QrcodeSupportedFormats !== 'undefined'
+    && Html5QrcodeSupportedFormats
+    && typeof Html5QrcodeSupportedFormats.QR_CODE === 'number')
+    ? [Html5QrcodeSupportedFormats.QR_CODE]
+    : null;
+
   var html5Qr = null;       // 当前 Html5Qrcode 实例
   var camActive = false;    // 相机是否已启动
   var scanHandled = false;  // 本次启动后是否已处理过扫码结果（防重复触发）
@@ -1217,16 +1237,21 @@
       ? { deviceId: { exact: opts.deviceId } }
       : { facingMode: opts.facingMode || DEFAULT_FACING };
 
-    return inst.start(
-      target,
-      {
+    var scanCfg = {
         fps: 10,
         qrbox: function (vw, vh) {
-          var s = Math.floor(Math.min(vw, vh) * 0.7);
+        var s = Math.floor(Math.min(vw, vh) * QRBOX_PCT);
           return { width: s, height: s };
         },
-        aspectRatio: 1
-      },
+      aspectRatio: 1,
+      // 预览没有做镜像，每帧正反解两次纯属浪费一半算力
+      disableFlip: true
+    };
+    if (QR_FORMATS) scanCfg.formatsToSupport = QR_FORMATS;
+
+    return inst.start(
+      target,
+      scanCfg,
       function (decodedText) { onDecoded(token, decodedText); },
       function (err) {
         // 忽略每帧的常规解码失败（未对准/模糊等），只处理致命错误
