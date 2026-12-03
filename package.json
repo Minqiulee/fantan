@@ -7,9 +7,13 @@
     "start": "node server.js",
     "start:local": "node --env-file=.env server.js",
     "test": "node test/run.mjs",
+    "test:scan": "node test/run.mjs --only=scan-login",
     "member-keygen": "node scripts/member-keygen.mjs"
   },
   "dependencies": {
     "pg": "^8.13.1"
+  },
+  "devDependencies": {
+    "qrcode-generator": "^2.0.4"
   }
 }

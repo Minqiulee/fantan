@@ -61,12 +61,13 @@
 │   ├── helpers.mjs        # 基座：起服务、HTTP 客户端、连库、CSV 解析
 │   ├── archive.test.mjs   # 主流程：锁定即归档 / 聚合 / 两种 CSV / reset / 跨场分账 / append-only
 │   ├── archive-failure.test.mjs # 故障路径：归档失败、reset 拦截、archive-sync、重启回填
-│   └── multi-instance.test.mjs  # 多实例：共享存储、跨实例 SSE、并发写、集群上限、重启不掉登录
+│   ├── multi-instance.test.mjs  # 多实例：共享存储、跨实例 SSE、并发写、集群上限、重启不掉登录
+│   └── scan-login.test.mjs      # 扫码登录 e2e：真 Chromium + 画布假摄像头，走完解码到登记的链路
 ├── Dockerfile             # 多阶段构建，node:26-slim
 ├── fly.toml               # Fly.io 部署配置（可替换为任意平台）
 ├── .github/workflows/fly-deploy.yml  # 推送到 main/master 自动部署
 ├── DEPLOY.md              # 数据库与 Fly.io 部署补充说明
-└── package.json           # 仅一个依赖：pg
+└── package.json           # 运行时仅一个依赖：pg（devDependency 只有测试用的二维码生成器）
 ```
 
 请求分流：`/api/stream` → SSE；`/api/*` → JSON 接口；其余 → `public/` 静态文件。页面入口由 `server.js` 的 `PAGE_ENTRY` 映射（`/` → `index/index.html`，`/staff` → `staff/index.html`，`/admin` → `admin/index.html`，`/bigscreen` → `bigscreen/index.html`；旧的 `/xxx.html` 直链一并保留，路径穿越被拦）。
@@ -335,8 +336,8 @@ CSV 用 UTF-8 BOM + CRLF，Excel 双击不乱码；列头顺序固定，见 7.3�
 - 入口：直接访问 `/bigscreen` 即可，**公开可见、不需要登录或口令**（现场投屏打开即看）；也支持 `?sid=` 指定场次、`?token=` 复用员工会话（仍会从地址栏抹掉，只存本地），管理界面（`/admin`）的「大屏」入口就是带上当前场次与令牌新开窗口
 - 数据来源：`GET /api/stream?sid=&view=bigscreen`（带 `token` 时一并带上），与员工端、玩家端**同一条 SSE 通道**；落库变更走 `state`（带版本号），草稿走 `draft` 补丁（500ms 合并），没有额外轮询
 - 权限：`view=bigscreen` 会下发开奖前的选项，**默认公开**——拿到 URL 的人都能看到，这是「免登录投屏」的代价。设 `BIGSCREEN_PUBLIC=0` 即恢复「只认有效员工 token」，匿名请求返回 403 `bigscreen_unauthorized`。无论哪种模式，玩家端自己仍走 `publicPlayers()`，开奖前拿不到任何人的选项
-- 版面：六张投注盘沿一条椭圆桌沿围成半圈，**盘面按所在位置的椭圆外法线转角**，弧心挂「本场结果」牌匾；盘宽由可用弧长反推，席位变了（或换到 8 席）也只是盘自动收小，不会叠在一起。窗口窄于 820px、或竖屏时不再环形铺开，改成两列网格 + 顶部牌匾
-- 每张盘上沿外侧挂两行牌：上「贵宾 N」、下脱敏会员号（`****123`，只保留末 3 位）。两行都在盘面之外、不压盘面；整组随盘面转角反向转掉一半，盘可以斜、字不能躺。空席没有会员号，只剩贵宾牌
+- 版面：六张投注盘沿一条椭圆桌沿围成半圈，**盘面按所在位置的椭圆外法线转角**，弧心挂「本场结果」牌匾；盘宽由可用弧长反推，席位变了（或换到 8 席）也只是盘自动收小，不会叠在一起。桌沿本身是一条**短轴 1.6×视口高**的整圈椭圆，**底沿钉在 .9146H**、只往上长：16:9 下顶端落到 −.685H，画面里只剩它的下部 **4/7**（席位环与桌沿同一条椭圆往里缩一档，短轴一变两者一起动，不会各走各的）。竖屏、窗口窄于 820px 时不再环形铺开，改成两列网格 + 顶部牌匾；矮屏（< 600px 高，手机横屏）短轴退回 .485H —— 4/7 的裁切需要 .315H 的纵向余量，那种高度上盘阵会压到牌匾下面
+- 每张盘上沿外侧挂两行牌：上「贵宾 N」、下脱敏会员号（`****123`，只保留末 3 位）。两行都在盘面之外、不压盘面；整组跟着盘体一起转（朝向永远与盘面一致，端部盘斜，牌子也斜）。空席没有会员号，只剩贵宾牌
 - 视觉状态（**只靠图形，不写状态文字**）：
   - **未选择** — 盘面压暗一档，没有任何筹码
   - **已选待确认** — 筹码已压上，但选中格是暗金、不抢眼（这是现场最容易吵的一态：「我选了为什么不算」，远看必须和「已确认」分得开）
@@ -775,13 +776,15 @@ fly deploy
 
 ```bash
 npm test                                  # 用 Docker 起临时 postgres:16-alpine，跑完自动删容器
+npm run test:scan                         # 只跑扫码登录 e2e（需 Playwright，见下）
 TEST_DATABASE_URL=postgres://... npm test # 复用已有库，不碰 Docker
 ```
 
-覆盖范围（112 个用例，跑真实 `server.js` + 真实 Postgres，不 mock 业务逻辑）：
+覆盖范围（113 个用例，跑真实 `server.js` + 真实 Postgres，不 mock 业务逻辑）：
 
 | 文件 | 覆盖 |
 |---|---|
+| `test/scan-login.test.mjs` | **真浏览器扫码登录**：Chromium 打开玩家端，`getUserMedia` 被换成播放二维码的画布流 → 前端 `html5-qrcode` 自己解码 → 上报内容与编码一致 → 页面切「已登记 · 待预测」、玩法说明弹出、无 JS 报错 → 员工端快照里能看到该玩家且不含明文会员号；随后覆盖 `seat_required` / 幂等重扫 / `member_other_seat` / `seat_member_conflict` / 登出后同座换人 / `scan_empty` / `scan_too_long` / `scan_locked`。**需要 Playwright**：未安装时该文件整体 skip，其余用例照跑 |
 | `test/sse-liveness.test.mjs` | SSE 建连的写库边界：在场玩家重连不写库、不推进版本；离开后重连（本轮未锁定）撤销 `left_at` 且首帧就回到名单；本轮已锁定则名单冻结、重连不撤销 |
 | `test/seat.test.mjs` | 席位配置：创建即按清单物化（默认 6 个，编号 1/2/3/5/6/8）、非法人数拒绝；加入：必须选座、占用冲突、越界、重复加入沿用原席位（传别的号也不换座）、非法席位号；缩容不能挤掉已占用席位、扩容按清单补空席位；扫码必须已选席位、同一会员不能换座、一个席位一轮只坐一人、离开后同席位可换人；`reset` 保留设备绑定、只清本轮会员，扫码自动落回原席位；并发抢同一席位只有一个设备成功 |
 | `test/archive.test.mjs` | 登录/口令/扫码/预测的全部错误码；锁定与归档同事务；当日聚合口径（场次/轮次/去重人数/命中）；`detail`/`round` 两种 CSV 的列头、转义、命中判定，以及已移除的 `member` 口径返回 400；`reset` 不清归档；0 人轮次口径；跨场次分账与 `sid` 筛选；日期区间与非法日期；接口鉴权；append-only 触发器拒绝 UPDATE/DELETE/TRUNCATE |
@@ -793,9 +796,14 @@ TEST_DATABASE_URL=postgres://... npm test # 复用已有库，不碰 Docker
 
 - 测试会 `DROP SCHEMA public CASCADE`，**`TEST_DATABASE_URL` 绝不能指向有数据的库**；
 - 两个测试文件共用一个 schema，入口固定 `--test-concurrency=1` 串行执行；
-- 失败路径测试会临时改名归档表、禁用触发器来制造故障，属测试专用，生产代码没有这些操作。
+- 失败路径测试会临时改名归档表、禁用触发器来制造故障，属测试专用，生产代码没有这些操作；
+- 扫码 e2e 的浏览器依赖不在 `package.json` 里（避免所有人为此装 Chromium）。按需解析：
+  `PLAYWRIGHT_PATH` → `require('playwright')` → `require('playwright-core')`，都没有就 skip；
+  本机 Playwright 版本与已下载的浏览器对不上时，用 `CHROME_PATH` 指定可执行文件：
+  `PLAYWRIGHT_PATH=/path/to/playwright CHROME_PATH=/path/to/chrome npm run test:scan`。
 
-仍建议手工验证的部分（自动化尚未覆盖）：SSE 实时推送与断线重连、双设备一致性、三语界面、扫码相机权限。
+仍建议手工验证的部分（自动化尚未覆盖）：SSE 实时推送与断线重连、双设备一致性、三语界面、真机相机权限
+（e2e 用画布流代替真实摄像头，覆盖的是解码与上报链路，不覆盖 iOS/Android 的权限弹窗与前后镜头切换）。
 
 ---
 

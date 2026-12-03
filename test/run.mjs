@@ -2,7 +2,9 @@
  * 测试入口：起临时 Postgres（或复用 TEST_DATABASE_URL），再跑全部测试文件。
  *
  * 用法：
- *   npm test                              # 自动用 Docker 起 postgres:16-alpine（端口 55432）
+ *   npm test                              # 自动用 Docker 起 postgres:16-alpine（端口 55432 之外的空闲端口）
+ *   npm run test:scan                     # 只跑扫码登录 e2e（需要 Playwright，见该文件头）
+ *   node test/run.mjs --only=scan-login   # 同上，按文件名子串过滤
  *   TEST_DATABASE_URL=postgres://... npm test   # 用已有库，不碰 Docker
  *
  * 注意：
@@ -17,7 +19,7 @@ import { Client } from 'pg';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CONTAINER = 'oddeven-test-pg';
-const FILES = [
+const ALL_FILES = [
   'test/store-cache.test.mjs',
   'test/member-crypto.test.mjs',
   'test/archive.test.mjs',
@@ -31,8 +33,17 @@ const FILES = [
   'test/sse-liveness.test.mjs',
   'test/identity.test.mjs',
   'test/presence.test.mjs',
-  'test/seat.test.mjs'
+  'test/seat.test.mjs',
+  'test/scan-login.test.mjs'
 ];
+
+/** --only=<substring>：只跑文件名命中的那几个（调试单个用例时省时间）。 */
+const only = (process.argv.slice(2).find((a) => a.startsWith('--only=')) || '').split('=')[1] || '';
+const FILES = only ? ALL_FILES.filter((f) => f.includes(only)) : ALL_FILES;
+if (!FILES.length) {
+  console.error('--only=' + only + ' 没有匹配到任何测试文件');
+  process.exit(1);
+}
 
 let url = process.env.TEST_DATABASE_URL || '';
 let containerStarted = false;
