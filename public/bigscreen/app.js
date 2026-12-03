@@ -250,27 +250,33 @@
   }
 
   /* ---------- 布局：环形（桌面） / 网格（窄屏） ----------
-   * 对着示意图的做法：六张盘沿桌沿围半圈，弧心挂本场结果。
+   * 六张盘沿桌沿围下半圈，桌心上沿挂本场结果。
+   *   0. 桌沿是**整圈椭圆**：长轴 = 视口宽（trxK .5，两端正好落在屏幕左右边缘），
+   *      短轴 = 视口高的 .97 倍（tryK .485），圆心压在 .4296H。
+   *      圆心 = 短半轴 × .9685 − Δ：.9685 是金条可见外沿的半径比例，减掉 Δ 是因为
+   *      "短轴每加长 Δ，圆心就同步上移 Δ" —— 两者一起动，金条**底沿**才能钉在原地不动。
+   *      代价是椭圆顶端被推到屏幕上方 2Δ（16:9 下 44px），那一截落在屏幕外、没有可见内容，
+   *      顶边看到的是金条的断面（金芯那条亮带）—— 视觉上就是"桌面一直延伸到画面外"。
+   *      16:9 下：金条外沿 −0.04H（出顶）~ 0.90H，横竖比 1920 : 1048 ≈ 1.83 : 1。
    *   1. 席位环不是另立一条椭圆，而是**桌沿金线那条椭圆往里缩一档**：
    *      圆心、rx、ry 全部由 --tbl-* 那套参数（tcyK / trxK / tryK）算出来，
    *      所以窗口缩放、换分辨率、浏览器缩放时，席位与桌沿永远同一弧度、同一条线。
-   *      盘心到金线的法向距离固定为盘宽的一个系数，弧线上每张盘到桌沿的缺口等宽。
-   *   2. 盘面按该点的**外法线**转角：盘的下沿朝外、牌位朝桌心，一圈盘才像搁在同一张桌沿上。
-   *      转角只取法线的一半多（rotK），转满了盘面就横躺，投屏远看一个字都认不出。
+   *      盘心到金线的法向距离 = 半个盘宽 + 缺口；缺口按该点的曲率现算（见 layoutRing），
+   *      保证盘底边与切线平行的同时，两个下角不会啃进金边。
+   *   2. 盘面按该点的**外法线**转角（不打折、不封顶）：盘的下沿朝外、底边与桌沿切线平行，
+   *      盘才像"搁在沿上"而不是斜插进去。端部两张因此会转到 50° 上下 —— 这是贴切线的代价。
    *   3. 盘宽由弧长反推：相邻盘的弧长必须大于盘宽，席位再多也不会叠。
    *   4. 桌沿铜条由 --tbl-* 画出，和席位环同一套几何 —— 别在这里另写一套百分比。
    */
   var GEO = {
-    span: 74,        // 席位弧的半角（度），从正下方沿金线量起；下半圈是 ±90°
-    rotK: .60,       // 盘面转角 = 外法线 × K
-    rotMax: 34,      // 转角封顶
-    gap: .30,        // 相邻盘之间的缝（相对盘宽）：盘是斜着的，包围盒比盘宽大不少
+    span: 66,        // 席位弧的半角（度），从正下方沿金线量起；下半圈是 ±90°
+    gap: .20,        // 相邻盘之间的缝（相对盘宽）：盘是斜着的，包围盒比盘宽大不少
     cardW: .145,     // 盘宽上限（视口宽的比例）
     cardH: .27,      // 盘宽上限（视口高的比例）
     rimK: .870,      // 席位基准线 = 桌沿铜条的**内沿**（CSS 里暗槽起于 87.1%）
     seatInset: .66,  // 第二遍估弧长时的内缩量（盘宽的倍数）；最终内缩按各盘的转角现算
     rimGap: .10,     // 盘外角到铜条内沿的缺口（盘宽的倍数）
-    tcyK: .40, trxK: .53, tryK: .511          // 桌沿椭圆（= .rim 的 --tbl-*）
+    tcyK: .4296, trxK: .50, tryK: .485        // 桌沿椭圆（= .rim 的 --tbl-*）：短轴 +22px，圆心同步上移 22px
   };
 
   /** 桌沿铜条内沿的椭圆：与 pushTableVars 写进 --tbl-* 的是同一个盒子，半径按内沿收一档。
@@ -337,10 +343,17 @@
     return sign * ((lo - 1 + frac) / STEP) * Math.PI;
   }
 
-  /** 盘面转角：椭圆在这一点上的外法线方向（下沿朝外，牌位朝桌心） */
+  /** 盘面转角 = 椭圆在这一点上的外法线方向（下沿朝外，牌位朝桌心）。
+   *  不打折、不封顶：盘底边必须与桌沿切线**严格平行**，盘才像"搁在沿上"而不是斜插进去。
+   *  代价是端部两张会跟着弧线转到 60° 上下 —— 这是"贴切线"这件事本身的代价。 */
   function normalDeg(ang, rx, ry) {
-    var deg = -Math.atan2(Math.sin(ang) / rx, Math.cos(ang) / ry) * 180 / Math.PI;
-    return clampNum(deg * GEO.rotK, -GEO.rotMax, GEO.rotMax);
+    return -Math.atan2(Math.sin(ang) / rx, Math.cos(ang) / ry) * 180 / Math.PI;
+  }
+
+  /** 该点处椭圆的曲率半径（用来算方盘两角会往曲率外侧翘多少） */
+  function curveRadius(ang, rx, ry) {
+    var dx = rx * Math.cos(ang), dy = -ry * Math.sin(ang);
+    return Math.pow(dx * dx + dy * dy, 1.5) / (rx * ry);
   }
 
   /** 桌面（桌沿铜条）跟着视口走：宽度、圆心、半径都写进 --tbl-* */
@@ -392,9 +405,9 @@
       inset = Math.min(sw * GEO.seatInset, rim.rx * .55, rim.ry * .55);
     }
 
-    /* 盘是斜的，包住它的方框在法线上比盘宽伸出去一截（端部转到 34° 时是 .69 倍盘宽）。
-       所以盘心到金线的距离要按各自的转角补：补完之后，每张盘的**外角**到金线的缺口
-       处处等宽，端部不会啃进金线、底部也不会缩得太里面。 */
+    /* 盘底边是与切线平行的直线，桌沿是弯的 —— 直边贴到弧上，两个角必然往曲率外侧翘
+       （翘起量 = (sw/2)² / 2R，端部 R 最小、翘得最多）。所以缺口按各自的曲率现算：
+       底边始终与切线平行，缺口取"刚好让两角不进金边"的最小值。 */
     var gapPx = sw * GEO.rimGap;
 
     seatsEl.style.setProperty('--sw', sw.toFixed(1) + 'px');
@@ -403,9 +416,29 @@
       // 等弧长落位：相邻两盘的弧线距离相同，扁椭圆两端也不会挤
       var ang = n === 1 ? 0 : angAtArc(ring, (i - (n - 1) / 2) * pitch);
       var rot = normalDeg(ang, rim.rx, rim.ry);
-      var rad = Math.abs(rot) * Math.PI / 180;
-      var ext = sw * .5 * (Math.abs(Math.cos(rad)) + Math.abs(Math.sin(rad)));
-      var p = ringPoint(ang, rim.rx, rim.ry, Math.min(ext + gapPx, rim.rx * .55, rim.ry * .55));
+      var hs = sw * .5, rad = curveRadius(ang, rim.rx, rim.ry);
+      // 直边压到圆弧上，两角会比底边中点更靠近圆心：翘起量 = R − √(R² − (sw/2)²)
+      var sag = rad > hs ? rad - Math.sqrt(rad * rad - hs * hs) : hs;
+      var off = hs + Math.max(gapPx, sag + 4);
+      /* 上面是解析近似；扁椭圆端部的曲率变化太陡，会差 1–2px。
+         这里再量一次两个下角在"内沿椭圆"里的归一化半径，超了就往外让 ——
+         保证任何视口比例下，盘角都不会啃进金边的内沿。 */
+      for (var k = 0; k < 3; k++) {
+        var tx = rim.rx * Math.cos(ang), ty = -rim.ry * Math.sin(ang);
+        var tl = Math.hypot(tx, ty) || 1;
+        var nx = Math.sin(ang) / rim.rx, ny = Math.cos(ang) / rim.ry;
+        var nl = Math.hypot(nx, ny) || 1;
+        nx /= nl; ny /= nl;
+        var px0 = rim.rx * Math.sin(ang) - off * nx, py0 = rim.ry * Math.cos(ang) - off * ny;
+        var worst = 0;
+        for (var e = -1; e <= 1; e += 2) {
+          var qx = px0 + e * hs * tx / tl, qy = py0 + e * hs * ty / tl;
+          worst = Math.max(worst, Math.hypot(qx / rim.rx, qy / rim.ry));
+        }
+        if (worst <= 0.998) break;
+        off += (worst - 0.998) * Math.min(rim.rx, rim.ry);
+      }
+      var p = ringPoint(ang, rim.rx, rim.ry, off);
       var s = slots[i];
       s.el.style.left = (rim.cx + p.x).toFixed(1) + 'px';
       s.el.style.top = (rim.cy + p.y).toFixed(1) + 'px';

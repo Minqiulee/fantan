@@ -84,8 +84,8 @@ body {
    —— 内沿（86.95% 那道硬边）是 JS 里 rimK=.870 的那条线，盘按它内缩排；
       改这些百分比时，app.js 的 GEO.rimK 要一起改。 */
 .felt .rim {
-  position: absolute; left: 50%; top: var(--tbl-cy, 40%); transform: translate(-50%, -50%);
-  width: var(--tbl-w, 106%); height: var(--tbl-h, 102.2%);
+  position: absolute; left: 50%; top: var(--tbl-cy, 43%); transform: translate(-50%, -50%);
+  width: var(--tbl-w, 100%); height: var(--tbl-h, 97%);
   border-radius: 50%; z-index: 2;
   background: radial-gradient(closest-side,
     rgba(255, 236, 190, 0) 0%,
