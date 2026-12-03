@@ -384,57 +384,69 @@ body {
 
 /* ---------- 弧心：本场结果 ---------- */
 .hub {
-  position: absolute; left: 50%; top: clamp(4px, .9vh, 14px); transform: translateX(-50%);
-  /* 再按高度封一档：矮屏（手机横屏）上牌匾不能吃掉半屏，否则压在下方席位的牌位上 */
-  width: min(clamp(286px, 26vw, 560px), 44vh);
+  position: absolute; left: 50%; top: clamp(6px, 1.5vh, 24px); transform: translateX(-50%);
+  /* 匾是横长的一张（含两侧祥云），宽度按视口给，再按高度封一档：
+     矮屏（手机横屏）上牌匾不能吃掉半屏，否则压在下方席位的牌位上 */
+  width: min(clamp(430px, 46vw, 1300px), 92vh);
   display: flex; flex-direction: column; align-items: center; gap: clamp(6px, 1vh, 14px);
   pointer-events: none;
 }
 .plaque {
-  position: relative; width: 100%; aspect-ratio: 400 / 282;
-  display: flex; flex-direction: column; align-items: center;
-  padding: 15% 9% 6%;
-  filter: drop-shadow(0 1.1em 2.2em rgba(0, 0, 0, .62));
+  position: relative; width: 100%; aspect-ratio: 2240 / 920;
+  filter:
+    drop-shadow(0 0 .5em rgba(255, 176, 84, .18))
+    drop-shadow(0 1.1em 2.2em rgba(0, 0, 0, .62));
 }
-/* 牌匾外形与双金框都在这张 SVG 里（外形带上下尖角，四角小菱形） */
-.plq-bg { position: absolute; inset: 0; width: 100%; height: 100%; }
-/* 匾后的宝相花光轮：一圈放射金线 + 两道细金环，只从匾沿露出半圈，
-   远看是匾在发光，近看是中式团花。压到最低透明度，绝不抢数字 */
+/* 匾体：一张透明底的鎏金云纹牌匾（public/assets/plaque.webp）。
+   金框、卷草、祥云、红芯都是图里的，CSS 只负责摆字与身后的光。
+   文字盒的位置按图实测：红芯 x 25%–74%、y 25%–82%，四角卷草与顶部垂饰往里卷，
+   所以标签从 29.5% 起、数字收在 41%–79%，字永远不会压到雕花上。 */
+.plq-bg {
+  position: absolute; inset: 0; width: 100%; height: 100%;
+  display: block; pointer-events: none; user-select: none;
+  /* 图里的金偏沉，往亮里提一档，跟屏幕四周的鎏金云饰对上 */
+  filter: saturate(1.07) brightness(1.05);
+}
+/* 匾后的暖金光池：从匾沿往外散，把牌匾从暗红绒面里托起来 */
 .plaque::before {
-  content: ""; position: absolute; left: 50%; top: 52%; transform: translate(-50%, -50%);
-  width: 176%; aspect-ratio: 1; z-index: -1; pointer-events: none;
+  content: ""; position: absolute; left: 50%; top: 56%; transform: translate(-50%, -50%);
+  width: 128%; height: 210%; z-index: -1; pointer-events: none;
   background:
-    repeating-conic-gradient(from 0deg,
-      rgba(255, 206, 120, .065) 0deg 1.3deg, transparent 1.3deg 15deg),
-    radial-gradient(closest-side, transparent 68.6%, rgba(255, 204, 116, .13) 69.2%, transparent 70.4%),
-    radial-gradient(closest-side, transparent 76.4%, rgba(255, 204, 116, .10) 77%, transparent 78%),
-    radial-gradient(closest-side, rgba(255, 150, 60, .10) 0%, rgba(255, 150, 60, .04) 42%, transparent 62%);
-  -webkit-mask-image: radial-gradient(closest-side, transparent 44%, #000 56%, #000 94%, transparent 100%);
-  mask-image: radial-gradient(closest-side, transparent 44%, #000 56%, #000 94%, transparent 100%);
+    radial-gradient(48% 40% at 50% 50%, rgba(255, 176, 96, .16) 0%, rgba(255, 140, 56, .06) 52%, transparent 74%);
 }
 .plq-lab {
-  position: relative; z-index: 1;
+  position: absolute; left: 29%; right: 29%; top: 29.5%; height: 10%;
+  z-index: 1; display: flex; align-items: center; justify-content: center;
   font-family: var(--serif); font-weight: 700;
-  font-size: clamp(14px, 3.2vh, 40px);
-  letter-spacing: .16em; text-indent: .16em;
+  font-size: clamp(12px, 2.6vh, 34px); line-height: 1;
+  letter-spacing: .16em; text-indent: .16em; white-space: nowrap;
   color: #f3d9a6;
-  text-shadow: 0 .05em .18em rgba(0, 0, 0, .75), 0 0 .6em rgba(255, 190, 90, .28);
+  text-shadow: 0 .06em .2em rgba(28, 0, 0, .9), 0 0 .55em rgba(255, 190, 90, .26);
 }
 .plq-num {
-  position: relative; z-index: 1; flex: 1;
-  display: flex; align-items: center; justify-content: center;
-  font-family: var(--serif);
-  font-size: clamp(64px, 19vh, 210px); font-weight: 800; line-height: .96;
-  font-variant-numeric: tabular-nums;
-  background: linear-gradient(180deg, #fffdf4 0%, #fdefc8 26%, #efc987 62%, #c08f3e 100%);
+  position: absolute; left: 27%; right: 27%; top: 41%; bottom: 21%;
+  z-index: 1; display: flex; align-items: center; justify-content: center;
+  font-family: "Georgia", "Times New Roman", var(--serif);
+  /* 字号按匾高给：数字框高 38%，字身去掉上下留白正好填满 */
+  font-size: min(clamp(92px, 10vw, 286px), 20vh);
+  font-weight: 700; line-height: 1;
+  font-variant-numeric: lining-nums tabular-nums;
+  /* 鎏金数字：顶上一道近白的反光，腰上转到饱和金，底下压到深琥珀再回一道亮边，
+     跟参考图里那枚大字一样有"铸出来的厚度"而不是一片平黄 */
+  background: linear-gradient(176deg,
+    #fffdf6 0%, #fff5d6 13%, #fae0a2 32%, #eebc55 54%,
+    #cf8f2c 74%, #a26614 88%, #f4d795 100%);
   -webkit-background-clip: text; background-clip: text; color: transparent;
-  filter: drop-shadow(0 .03em .06em rgba(84, 30, 4, .65)) drop-shadow(0 0 .5em rgba(255, 176, 70, .30));
+  filter:
+    drop-shadow(0 .016em .028em rgba(56, 16, 0, .85))
+    drop-shadow(0 .052em .07em rgba(56, 16, 0, .5))
+    drop-shadow(0 0 .16em rgba(255, 196, 104, .5))
+    drop-shadow(0 0 .58em rgba(255, 148, 44, .34));
 }
 .plaque.idle .plq-num {
-  font-size: clamp(17px, 2.4vh, 30px); font-weight: 700;
+  font-size: clamp(15px, 2.9vh, 34px); font-weight: 700; line-height: 1;
   letter-spacing: .2em; text-indent: .2em;
-  -webkit-text-fill-color: rgba(234, 208, 164, .78); background: none; filter: none;
-  padding-top: .3em;
+  -webkit-text-fill-color: rgba(234, 208, 164, .82); background: none; filter: none;
 }
 
 /* 空态提示：只有"还没人 / 没场次"时才出现，挂在匾下 */
@@ -512,8 +524,10 @@ body {
 }
 .board.is-grid .felt { display: none; }
 .board.is-grid .hub { position: static; transform: none; width: 100%; flex: none; order: 0; }
-.board.is-grid .plaque { width: min(76%, 310px, 64vh); padding-left: 13%; padding-right: 13%; }
-.board.is-grid .plq-lab { font-size: clamp(13px, 2.6vw, 22px); }
+.board.is-grid .plaque { width: min(94%, 380px, 52vh); }
+.board.is-grid .plq-lab { font-size: clamp(12px, 2.6vw, 20px); }
+/* 网格里匾宽由列宽/封顶决定，不跟视口宽走，字号单独给一档；容器查询可用时自动接管 */
+.board.is-grid .plq-num { font-size: min(19.6vw, 83px); }
 .board.is-grid .seats {
   position: static; inset: auto; flex: 1; order: 1; min-height: 0;
   overflow-y: auto; -webkit-overflow-scrolling: touch;
@@ -541,7 +555,16 @@ body {
 .board.is-grid .clock { display: none; }
 .board.is-grid .corner { width: clamp(48px, 14vw, 90px); height: clamp(48px, 14vw, 90px); opacity: .5; }
 .board.is-grid .cloud.cl, .board.is-grid .cloud.cr { width: 46vw; bottom: auto; top: 8%; opacity: .2; }
+.board.is-grid .cloud.ctl, .board.is-grid .cloud.ctr { display: none; }
 .board.is-grid .cloud.cr { right: -16%; }
 .board.is-grid .cloud.cl { left: -16%; }
 
 .hidden { display: none !important; }
+
+/* 有了容器查询，字号直接按匾高算，任何视口 / 网格模式下都不会溢出内芯 */
+@supports (container-type: size) {
+  .plaque { container-type: size; }
+  .plq-num, .board.is-grid .plq-num { font-size: 52cqh; }
+  .plq-lab, .board.is-grid .plq-lab { font-size: clamp(12px, 7.2cqh, 34px); }
+  .plaque.idle .plq-num { font-size: 9.4cqh; }
+}
