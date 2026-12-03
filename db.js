@@ -237,11 +237,11 @@ async function initArchiveTables(p) {
       archive_id    BIGINT  NOT NULL REFERENCES round_archive (archive_id), -- 所属轮次（不级联删除：归档行永不被删）
       member_id     TEXT    NOT NULL,   -- 会员号盲索引 ref（m_…）；历史归档行为明文原文
       member_enc    TEXT,               -- 会员号密文（mid:v1:…）；历史归档行为 NULL，不回填
-      odd_even      TEXT,               -- 预测单双（null = 未提交）
-      number        INTEGER,            -- 预测数字（null = 未提交）
-      submitted     BOOLEAN NOT NULL DEFAULT FALSE, -- 是否提交过预测
-      odd_even_hit  BOOLEAN NOT NULL DEFAULT FALSE, -- 单双是否命中（未提交恒为 false）
-      number_hit    BOOLEAN NOT NULL DEFAULT FALSE, -- 数字是否命中（未提交恒为 false）
+      odd_even      TEXT,               -- 预测单双（null = 未选这一项或未提交）
+      number        INTEGER,            -- 预测数字（null = 未选这一项或未提交）
+      submitted     BOOLEAN NOT NULL DEFAULT FALSE, -- 是否提交过预测（部分提交也算）
+      odd_even_hit  BOOLEAN NOT NULL DEFAULT FALSE, -- 单双是否命中（未提交 / 未选恒为 false）
+      number_hit    BOOLEAN NOT NULL DEFAULT FALSE, -- 数字是否命中（未提交 / 未选恒为 false）
       registered_at BIGINT  NOT NULL,   -- 扫码登记时间戳（毫秒）
       submitted_at  BIGINT,             -- 提交预测时间戳（毫秒）
       archived_at   BIGINT  NOT NULL,   -- 归档写入时间戳（毫秒）
@@ -355,17 +355,19 @@ async function initDb() {
       member_enc    TEXT,                   -- 会员号密文（mid:v<n>:…，按前缀挑密钥）
       round         INTEGER NOT NULL,       -- 场次内所属轮次
       seat_no       INTEGER,                -- 本轮登记的席位号（null = 席位化之前的历史行）
-      odd_even      TEXT,                   -- 预测单/双（null 表示未提交）
-      number        INTEGER,                -- 预测数字
+      odd_even      TEXT,                   -- 预测单/双（null = 未选或未提交）
+      number        INTEGER,                -- 预测数字（null = 未选或未提交）
       registered_at BIGINT NOT NULL,        -- 登记时间戳（毫秒）
-      submitted_at  BIGINT,                 -- 提交预测时间戳（毫秒）
+      bet_started_at BIGINT,                -- 本轮下注倒计时起点（登记成功那一刻；null = 倒计时机制之前的历史行）
+      submitted_at  BIGINT,                 -- 提交预测时间戳（毫秒；非空即「已提交」，是参赛的唯一凭据）
       left_at       BIGINT,                 -- 离开现场时间戳（null = 在场；仅大屏展示用）
       PRIMARY KEY (session_id, id)          -- 同一 ID 可同时存在于多个场次
     );
   `);
-  // 已有库补列：密文列、席位列都是后加的
+  // 已有库补列：密文列、席位列、下注计时列都是后加的
   await p.query('ALTER TABLE player ADD COLUMN IF NOT EXISTS member_enc TEXT;');
   await p.query('ALTER TABLE player ADD COLUMN IF NOT EXISTS seat_no INTEGER;');
+  await p.query('ALTER TABLE player ADD COLUMN IF NOT EXISTS bet_started_at BIGINT;');
 
   // 身份档案：一场内一份，跨该场次的轮次累计
   await p.query(`
@@ -560,6 +562,7 @@ function rowToSession(r) {
       oddEven: p.odd_even,
       number: p.number != null ? Number(p.number) : null,
       registeredAt: Number(p.registered_at),
+      betStartedAt: p.bet_started_at != null ? Number(p.bet_started_at) : null,
       submittedAt: p.submitted_at != null ? Number(p.submitted_at) : null,
       leftAt: p.left_at != null ? Number(p.left_at) : null
     };
@@ -593,7 +596,8 @@ const SNAPSHOT_SQL = `
       SELECT json_agg(json_build_object(
                'id', p.id, 'enc', p.member_enc, 'seat_no', p.seat_no,
                'odd_even', p.odd_even, 'number', p.number,
-               'registered_at', p.registered_at, 'submitted_at', p.submitted_at,
+               'registered_at', p.registered_at, 'bet_started_at', p.bet_started_at,
+               'submitted_at', p.submitted_at,
                'left_at', p.left_at) ORDER BY p.registered_at ASC) AS j
         FROM player p WHERE p.session_id = gs.session_id
     ) pl ON TRUE
@@ -689,7 +693,9 @@ async function archiveRoundInTx(client, session) {
   // 归档只记录锁定那一刻仍在场的玩家：已登出 / 已离开的人不算本轮参与，
   // 与实时大屏、员工端使用的是同一口径（见 server.presentPlayers）。
   const players = Object.values(session.players).filter((pl) => pl.leftAt == null);
-  const submitted = players.filter((pl) => pl.oddEven != null).length;
+  // 「已提交」的唯一凭据是 submitted_at：允许只选单双或只选数字的部分提交，
+  // 所以不能再用 odd_even 是否非空来判断参赛。
+  const submitted = players.filter((pl) => pl.submittedAt != null).length;
   const oddEven = lineOfNumber(session.number);
   const now = Date.now();
 
@@ -731,7 +737,11 @@ async function archiveRoundInTx(client, session) {
     const params = [];
     const tuples = [];
     for (const pl of chunk) {
-      const hasPred = pl.oddEven != null;
+      // 已提交 = submitted_at 非空；两项各自独立判定，缺哪项就按「未中」落库
+      // （没选数字但单双猜对，单双照样算命中，只是数字一栏 false）。
+      const hasPred = pl.submittedAt != null;
+      const hasOE = hasPred && (pl.oddEven === '单' || pl.oddEven === '双');
+      const hasNum = hasPred && pl.number != null;
       const base = params.length;
       tuples.push(
         `($${base + 1},$${base + 2},$${base + 3},$${base + 4},$${base + 5},` +
@@ -741,12 +751,12 @@ async function archiveRoundInTx(client, session) {
         archiveId,
         pl.id,
         pl.enc || null,
-        hasPred ? pl.oddEven : null,
-        hasPred && pl.number != null ? Number(pl.number) : null,
+        hasOE ? pl.oddEven : null,
+        hasNum ? Number(pl.number) : null,
         hasPred,
-        // 命中判定：单双按开奖数字奇偶性，数字按相等。未提交一律 false
-        hasPred && pl.oddEven === oddEven,
-        hasPred && pl.number != null && Number(pl.number) === Number(session.number),
+        // 命中判定：单双按开奖数字奇偶性，数字按相等。未选/未提交一律 false
+        hasOE && pl.oddEven === oddEven,
+        hasNum && Number(pl.number) === Number(session.number),
         pl.registeredAt,
         pl.submittedAt != null ? pl.submittedAt : null,
         now
@@ -776,6 +786,7 @@ function playerColumns(players) {
   const oes = [];
   const nums = [];
   const regs = [];
+  const betStarts = [];
   const subs = [];
   const lefts = [];
   for (const pl of players) {
@@ -790,10 +801,11 @@ function playerColumns(players) {
     oes.push(pl.oddEven);
     nums.push(pl.number);
     regs.push(pl.registeredAt);
+    betStarts.push(pl.betStartedAt != null ? Number(pl.betStartedAt) : null);
     subs.push(pl.submittedAt != null ? pl.submittedAt : null);
     lefts.push(pl.leftAt != null ? pl.leftAt : null);
   }
-  return { ids, encs, rounds, seats, oes, nums, regs, subs, lefts };
+  return { ids, encs, rounds, seats, oes, nums, regs, betStarts, subs, lefts };
 }
 
 /**
@@ -902,18 +914,23 @@ async function commitSnapshot(sessionId, expectedVersion, session) {
     if (players.length) {
       await client.query(
         `INSERT INTO player
-           (session_id, id, member_enc, round, seat_no, odd_even, number, registered_at, submitted_at, left_at)
-         SELECT $1, u.id, u.enc, u.round, u.seat_no, u.odd_even, u.number, u.registered_at, u.submitted_at, u.left_at
+           (session_id, id, member_enc, round, seat_no, odd_even, number, registered_at,
+            bet_started_at, submitted_at, left_at)
+         SELECT $1, u.id, u.enc, u.round, u.seat_no, u.odd_even, u.number, u.registered_at,
+                u.bet_started_at, u.submitted_at, u.left_at
            FROM unnest($2::text[], $3::text[], $4::int[], $5::int[],
                        $6::text[], $7::int[],
-                       $8::bigint[], $9::bigint[], $10::bigint[])
-             AS u(id, enc, round, seat_no, odd_even, number, registered_at, submitted_at, left_at)
+                       $8::bigint[], $9::bigint[], $10::bigint[], $11::bigint[])
+             AS u(id, enc, round, seat_no, odd_even, number, registered_at,
+                  bet_started_at, submitted_at, left_at)
          ON CONFLICT (session_id, id) DO UPDATE SET
            member_enc=EXCLUDED.member_enc,
            round=EXCLUDED.round, seat_no=EXCLUDED.seat_no,
            odd_even=EXCLUDED.odd_even, number=EXCLUDED.number,
+           bet_started_at=EXCLUDED.bet_started_at,
            submitted_at=EXCLUDED.submitted_at, left_at=EXCLUDED.left_at`,
-        [session.id, cols.ids, cols.encs, cols.rounds, cols.seats, cols.oes, cols.nums, cols.regs, cols.subs, cols.lefts]
+        [session.id, cols.ids, cols.encs, cols.rounds, cols.seats, cols.oes, cols.nums,
+          cols.regs, cols.betStarts, cols.subs, cols.lefts]
       );
     }
 

@@ -363,9 +363,11 @@
         return;
       }
       var rows = s.players.map(function (p) {
-        // 单双命中：基于开奖数字奇偶性判定，与语言无关（「单/單」「双/雙」字形差异不再影响结果）
-        var pOE = (p.oddEven === '单') === (n % 2 === 1), pN = p.number === n;
-        var pOEText = p.oddEven === '单' ? t('odd') : (p.oddEven === '双' ? t('even') : (p.oddEven || '—'));
+        // 单双命中：基于开奖数字奇偶性判定，与语言无关（「单/單」「双/雙」字形差异不再影响结果）。
+        // 部分提交时可能只有数字没有单双：没选的那一项按未中处理，不能因为 null 被算成命中。
+        var pOE = p.oddEven != null && (p.oddEven === '单') === (n % 2 === 1);
+        var pN = p.number != null && Number(p.number) === n;
+        var pOEText = p.oddEven === '单' ? t('odd') : (p.oddEven === '双' ? t('even') : '—');
         return '<tr><td>' + esc(p.maskedId || '****') + '</td>' +
           '<td>' + esc(pOEText) + '</td>' +
           '<td>' + esc(p.number != null ? p.number : '—') + '</td>' +

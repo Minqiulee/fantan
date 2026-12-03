@@ -318,7 +318,7 @@
 
       p_scanTitle: '扫描我的二维码',
       p_openCam: '打开相机扫描',
-      p_camTip: '对准你手中的二维码，自动识别',
+      p_camTip: '把码放进框内，大小约占框的一半，自动识别',
       p_camStarting: '正在启动相机…',
       p_camDenied: '相机权限被拒绝，请在浏览器设置中允许访问相机，或改用下方手动输入',
       p_camNotFound: '未检测到相机设备，请改用下方手动输入',
@@ -333,9 +333,18 @@
 
       p_predTitle: '提交预测',
       p_predBtn: '确认提交',
-      p_predHint: '点选即同步到现场大屏；点「确认提交」才算参赛，提交后不可修改。',
+      p_predHint: '点选即同步到现场大屏；倒计时结束前可提交，提交后不可修改；超时未提交将按当前已选内容自动提交。',
       p_oeCol: '单双',
       p_numCol: '数字',
+
+      /* 下注倒计时（顶部） */
+      p_betLabel: '下注倒计时',
+      p_betUnit: '秒',
+      p_betClosed: '已截止',
+      p_betExpiredHint: '本轮下注已截止，未提交的选择不再受理。',
+      p_autoSubmitted: '倒计时结束，已自动提交你的选择',
+      p_notSelected: '未选',
+      p_selAny: '请至少选择单双或数字中的一项',
 
       p_waitTitle: '已提交 · 等待工作人员开奖',
       p_waitHint: '工作人员确认前不会公布数字，请耐心等待～',
@@ -368,6 +377,8 @@
       p_predSubmitting: '预测已提交，等待开奖！',
       p_predSubmitFail: '提交失败',
       p_predClosed: '本轮已锁定，无法提交',
+      p_err_bet_closed: '本轮下注已截止',
+      p_err_pick_incomplete: '请至少选择单双或数字中的一项',
       p_logoutConfirm: '确认登出？将清除本机身份，需重新扫码。',
       p_loggedOut: '已登出',
 
@@ -375,7 +386,7 @@
       p_rulesTitle: '玩法说明',
       p_rule1: '扫描会员码完成登记，即进入本场',
       p_rule2: '先猜本轮开奖数字是「单」还是「双」',
-      p_rule3: '再猜一个 1-8 的数字，两项各只有一次机会，提交后不可修改',
+      p_rule3: '再猜一个 1-8 的数字；两项可以只选一项，登记后 30 秒内提交，超时按已选内容自动提交',
       p_rule4: '工作人员锁定数字后立即公布结果，命中按门店规则计分',
       p_rulesTap: '点击任意位置立即开始',
       p_rulesCountdown: '{n} 秒后自动关闭',
@@ -727,7 +738,7 @@
 
       p_scanTitle: '掃描我的二維碼',
       p_openCam: '打開相機掃描',
-      p_camTip: '對準你手中的二維碼，自動識別',
+      p_camTip: '把碼放進框內，大小約佔框的一半，自動識別',
       p_camStarting: '正在啟動相機…',
       p_camDenied: '相機權限被拒絕，請在瀏覽器設定中允許訪問相機，或改用下方手動輸入',
       p_camNotFound: '未偵測到相機裝置，請改用下方手動輸入',
@@ -742,9 +753,18 @@
 
       p_predTitle: '提交預測',
       p_predBtn: '確認提交',
-      p_predHint: '點選即同步到現場大屏；點「確認提交」才算參賽，提交後不可修改。',
+      p_predHint: '點選即同步到現場大屏；倒數結束前可提交，提交後不可修改；逾時未提交將按當前已選內容自動提交。',
       p_oeCol: '單雙',
       p_numCol: '數字',
+
+      /* 下注倒數（頂部） */
+      p_betLabel: '下注倒數',
+      p_betUnit: '秒',
+      p_betClosed: '已截止',
+      p_betExpiredHint: '本輪下注已截止，未提交的選擇不再受理。',
+      p_autoSubmitted: '倒數結束，已自動提交你的選擇',
+      p_notSelected: '未選',
+      p_selAny: '請至少選擇單雙或數字中的一項',
 
       p_waitTitle: '已提交 · 等待工作人員開獎',
       p_waitHint: '工作人員確認前不會公布數字，請耐心等待～',
@@ -777,6 +797,8 @@
       p_predSubmitting: '預測已提交，等待開獎！',
       p_predSubmitFail: '提交失敗',
       p_predClosed: '本輪已鎖定，無法提交',
+      p_err_bet_closed: '本輪下注已截止',
+      p_err_pick_incomplete: '請至少選擇單雙或數字中的一項',
       p_logoutConfirm: '確認登出？將清除本機身份，需重新掃碼。',
       p_loggedOut: '已登出',
 
@@ -784,7 +806,7 @@
       p_rulesTitle: '玩法說明',
       p_rule1: '掃描會員碼完成登記，即進入本場',
       p_rule2: '先猜本輪開獎數字是「單」還是「雙」',
-      p_rule3: '再猜一個 1-8 的數字，兩項各只有一次機會，提交後不可修改',
+      p_rule3: '再猜一個 1-8 的數字；兩項可以只選一項，登記後 30 秒內提交，逾時按已選內容自動提交',
       p_rule4: '工作人員鎖定數字後立即公佈結果，命中按門店規則計分',
       p_rulesTap: '點擊任意位置立即開始',
       p_rulesCountdown: '{n} 秒後自動關閉',
@@ -1159,7 +1181,7 @@
 
       p_scanTitle: 'Scan my QR code',
       p_openCam: 'Open camera to scan',
-      p_camTip: 'Point at your QR code to auto-recognize',
+      p_camTip: 'Fit the code inside the frame, about half its width',
       p_camStarting: 'Starting camera…',
       p_camDenied: 'Camera permission denied. Allow camera access in browser settings, or enter manually below',
       p_camNotFound: 'No camera device found. Please enter manually below',
@@ -1174,9 +1196,18 @@
 
       p_predTitle: 'Place your prediction',
       p_predBtn: 'Confirm & submit',
-      p_predHint: 'Your pick syncs to the screen instantly. Press confirm to enter — no changes after that.',
+      p_predHint: 'Your pick syncs to the screen instantly. Submit before the countdown ends — no changes after that; anything unstaked is auto-submitted when time runs out.',
       p_oeCol: 'Odd/Even',
       p_numCol: 'Number',
+
+      /* Betting countdown (top bar) */
+      p_betLabel: 'Betting closes in',
+      p_betUnit: 's',
+      p_betClosed: 'Closed',
+      p_betExpiredHint: 'Betting has closed — unsubmitted picks are no longer accepted.',
+      p_autoSubmitted: 'Time is up — your pick was submitted automatically',
+      p_notSelected: 'Not picked',
+      p_selAny: 'Pick at least one: Odd/Even or a number',
 
       p_waitTitle: 'Submitted · Waiting for staff to draw',
       p_waitHint: 'The number stays hidden until staff confirms. Please wait～',
@@ -1209,6 +1240,8 @@
       p_predSubmitting: 'Prediction submitted, waiting for draw!',
       p_predSubmitFail: 'Submit failed',
       p_predClosed: 'This round is locked',
+      p_err_bet_closed: 'Betting has closed for this round',
+      p_err_pick_incomplete: 'Pick at least one: Odd/Even or a number',
       p_logoutConfirm: 'Log out? This clears your local identity and requires re-scanning.',
       p_loggedOut: 'Logged out',
 
@@ -1216,7 +1249,7 @@
       p_rulesTitle: 'How to Play',
       p_rule1: 'Scan your member code to register for this session',
       p_rule2: 'Guess whether the winning number is Odd or Even',
-      p_rule3: 'Then pick a number from 1-8 — one guess each, no changes after submitting',
+      p_rule3: 'Then pick a number from 1-8 — either guess can be made alone; submit within 30s of registering, or your current pick is auto-submitted',
       p_rule4: 'Results show as soon as staff lock the number; hits earn points per store rules',
       p_rulesTap: 'Tap anywhere to start now',
       p_rulesCountdown: 'Closes in {n}s',

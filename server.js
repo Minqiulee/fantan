@@ -89,6 +89,61 @@ function parseNumber0to9(v) {
   return Number.isInteger(n) && n >= NUMBER_MIN && n <= NUMBER_MAX ? n : null;
 }
 
+/**
+ * 可选的猜数（部分选择用）：三态返回
+ *   缺失（null / undefined / 空串）→ undefined，表示「这一项没选」
+ *   非法（越界 / 非整数 / 布尔）    → null，调用方必须报错，不能悄悄当成没选
+ *   合法                            → 0–9 的整数
+ */
+function parseOptionalNumber(v) {
+  if (v === null || v === undefined) return undefined;
+  if (typeof v === 'string' && v.trim() === '') return undefined;
+  return parseNumber0to9(v);
+}
+
+/** 可选单双：三态返回（缺失 undefined / 非法 null / 合法 '单'|'双'）。 */
+function parseOptionalOddEven(v) {
+  if (v === null || v === undefined) return undefined;
+  if (v === '') return undefined;
+  return v === '单' || v === '双' ? v : null;
+}
+
+/* 下注窗口（玩家每一次「开始一轮」= 本轮登记成功那一刻起算）。
+ *
+ * 为什么以登记为起点、不以开场为起点：首轮可能在开场很久之后才有人入场，
+ * 用开场时间会让第一批玩家一进来就「已截止」；而按登记计时的窗口对每个人都公平，
+ * 也不会因为开奖时间早晚把还没到期的选择作废。
+ *
+ * 到期后：玩家端顶部倒计时归零，服务端把所有「已选未提交」的草稿自动提交
+ * （见 sweepAutoSubmit），部分选择的项照原样提交，未选的那一项按未中处理。
+ * BET_GRACE_MS 是给在途请求的容差：倒计时最后一刻发出的提交不能因为几毫秒网络延迟被判超时。 */
+const BET_WINDOW_MS = (() => {
+  const n = Number(process.env.BET_WINDOW_MS);
+  return Number.isFinite(n) && n >= 1000 ? Math.floor(n) : 30 * 1000;
+})();
+const BET_GRACE_MS = 800;
+const AUTO_SUBMIT_TICK_MS = 1000;
+
+/** 玩家本轮的下注窗口；登记时没有记起点（历史行）返回 null，按老行为不限时。 */
+function betWindowOf(player, now = Date.now()) {
+  if (!player || player.betStartedAt == null) return null;
+  const startedAt = Number(player.betStartedAt);
+  const endsAt = startedAt + BET_WINDOW_MS;
+  return {
+    startedAt,
+    endsAt,
+    windowMs: BET_WINDOW_MS,
+    remainMs: Math.max(0, endsAt - now),
+    open: now <= endsAt
+  };
+}
+
+/** 是否已过提交截止（含在途容差）。没有起点的历史行永远返回 false。 */
+function betClosedFor(player, now = Date.now()) {
+  if (!player || player.betStartedAt == null) return false;
+  return now > Number(player.betStartedAt) + BET_WINDOW_MS + BET_GRACE_MS;
+}
+
 /* 大屏（/bigscreen）默认公开：现场投屏直接打开即可，不弹登录/口令。
  * 代价是「拿到 URL 的人都能看到开奖前每个人的选项」，所以这里留一个开关：
  * 设 BIGSCREEN_PUBLIC=0 即恢复「仅有效员工 token 可见」。
@@ -523,7 +578,7 @@ function countChoices(session) {
   let submitted = 0, draft = 0;
   const players = presentPlayers(session);
   for (const p of players) {
-    if (p.oddEven != null) submitted += 1;
+    if (p.submittedAt != null) submitted += 1;
     else if (m && m.has(p.id)) draft += 1;
   }
   return {
@@ -543,10 +598,84 @@ function pendingDraftsOf(session) {
   const out = [];
   m.forEach((d, pid) => {
     const p = session.players[pid];
-    if (!p || p.leftAt != null || p.oddEven != null) return;
+    if (!p || p.leftAt != null || p.submittedAt != null) return;
     out.push({ pid, oddEven: d.oe, number: d.num, seq: d.seq, at: d.at });
   });
   return out.sort((a, b) => a.at - b.at);
+}
+
+/* ---------------- 下注倒计时到期：自动提交 ----------------
+ *
+ * 玩家点了选项但没按「提交」时，草稿只在进程内存里（不落库）。倒计时结束时必须把它
+ * 转成正式提交，否则「超时未提交就按当前选择自动提交」根本无从谈起。
+ *
+ * 设计取舍：
+ *   - 只认每个玩家自己的窗口（登记时刻 + BET_WINDOW_MS），不受别人提交快慢影响
+ *   - 每个实例只扫自己内存里有草稿的场次；草稿会经 PUB/SUB 复制到其他实例，
+ *     所以任何一台实例都能完成它看到的那些玩家的自动提交
+ *   - 落库仍走 store.mutate：CAS 保证同一条玩家不会因为多实例 / 重复扫描被提交两次
+ *   - 已提交 / 已离开 / 一项都没选的玩家跳过；没选的那一项保持 null（开奖判未中）
+ */
+async function autoSubmitExpired(sid, drafts) {
+  const out = await store.mutate(sid, (s) => {
+    if (s.status !== 'open' || s.number != null) return { skip: true, result: { count: 0, pids: [] } };
+    const now = Date.now();
+    const pids = [];
+    for (const [pid, d] of drafts) {
+      const p = s.players[pid];
+      if (!p || p.leftAt != null || p.submittedAt != null) continue;
+      if (!betClosedFor(p, now)) continue;
+      if (!d || (d.oe == null && d.num == null)) continue;
+      // 部分选择照原样提交：没选的那一项留 null，开奖时按未中处理
+      p.oddEven = d.oe == null ? null : d.oe;
+      p.number = d.num == null ? null : Number(d.num);
+      p.submittedAt = now;
+      p.leftAt = null;
+      pids.push(pid);
+    }
+    if (!pids.length) return { skip: true, result: { count: 0, pids } };
+    return { result: { count: pids.length, pids } };
+  });
+
+  if (out.notFound || !out.result || !out.result.count) return;
+  // 草稿使命结束：从内存里摘掉（随后广播的 draft 补丁也会把它标成 null）。
+  // 同时把「已清空」发布给其他实例，避免它们的内存里留着一条永远不会再用的草稿。
+  const drops = [];
+  out.result.pids.forEach((pid) => {
+    const seq = draftSeqOf(sid, pid);
+    dropDraft(sid, pid);
+    drops.push({ pid, draft: null, seq });
+  });
+  publishDrafts(sid, drops);
+  console.log('[bet] 倒计时结束，自动提交 ' + out.result.count + ' 人 sid=' + sid);
+  await audit(null, 'system', 'bet_auto_submit', {
+    sid,
+    detail: { round: out.session ? out.session.round : null, count: out.result.count }
+  });
+}
+
+/** 扫一遍本地有草稿的场次：只有「窗口已到期」的玩家会被自动提交。
+ *  先用读缓存做一次廉价判断（没有到期的人就完全不碰库），命中才进 store.mutate；
+ *  缓存可能落后几秒，落后只会让写入晚一拍 —— 在线玩家的客户端自己也会在同一刻提交。 */
+async function sweepAutoSubmit() {
+  const now = Date.now();
+  for (const sid of Array.from(draftStore.keys())) {
+    const drafts = draftStore.get(sid);
+    if (!drafts || drafts.size === 0) continue;
+    try {
+      const s = await store.load(sid);
+      if (!s || s.status !== 'open' || s.number != null) continue;
+      let due = false;
+      for (const pid of drafts.keys()) {
+        const p = s.players[pid];
+        if (p && p.leftAt == null && p.submittedAt == null && betClosedFor(p, now)) { due = true; break; }
+      }
+      if (!due) continue;
+      await autoSubmitExpired(sid, drafts);
+    } catch (e) {
+      console.error('[bet] 自动提交失败 sid=' + sid + ':', e && e.message ? e.message : e);
+    }
+  }
 }
 
 /** 单个玩家的选择态（对外统一口径）：submitted > draft > none。
@@ -554,7 +683,7 @@ function pendingDraftsOf(session) {
 function choiceOf(session, pid) {
   const p = session.players[pid];
   if (!p) return 'none';
-  if (p.oddEven != null) return 'submitted';
+  if (p.submittedAt != null) return 'submitted';
   return draftOf(session.id, pid) ? 'draft' : 'none';
 }
 
@@ -595,8 +724,12 @@ function buildStatePayload(session, pid, view) {
     me: me ? {
       id: me.id,
       maskedId: me.maskedId,
+      submitted: me.submittedAt != null,
       oddEven: me.oddEven,
       number: me.number,
+      // 本人这一刻的下注窗口：玩家端顶部倒计时、提交截止与自动提交都以它为准
+      // （没有起点 = 倒计时机制之前的历史行，给 null，前端不显示倒计时、不限时）
+      bet: betWindowOf(me),
       // 草稿只在内存：刷新/重连后靠它把选择恢复出来，避免玩家以为白点了
       draft: myDraft ? { oe: myDraft.oe, num: myDraft.num, seq: myDraft.seq } : null
     } : null
@@ -1326,9 +1459,9 @@ function publicPlayers(session) {
       id: p.id,
       maskedId: p.maskedId,
       seatNo: p.seatNo,
-      submitted: p.oddEven != null,
+      submitted: p.submittedAt != null,
       status: choiceOf(session, p.id),
-      draft: !!(drafts && drafts.has(p.id)) && p.oddEven == null,
+      draft: !!(drafts && drafts.has(p.id)) && p.submittedAt == null,
       isVeteran: completed >= 1
     };
     if (locked) { // 已开奖：展示每个人的预测与命中
@@ -1360,7 +1493,7 @@ function bigscreenPlayers(session) {
   const drafts = draftStore.get(session.id);
   return presentPlayers(session).map((p) => {
     const completed = (session.identities[p.id] || {}).completedRounds || 0;
-    const submitted = p.oddEven != null;
+    const submitted = p.submittedAt != null;
     const d = submitted ? null : (drafts && drafts.get(p.id)) || null;
     return {
       id: p.id,
@@ -2075,9 +2208,10 @@ async function handleApi(req, res, url) {
       }
 
       // 情况三：本场次本轮新码 → 建档（席位号随玩家一起落库，便于大屏/员工端按座位展示）
+      // betStartedAt = 本轮下注倒计时起点：玩家「开始这一轮」就在登记这一刻。
       s.players[id] = {
         id, enc, maskedId, seatNo: seat.no, oddEven: null, number: null,
-        registeredAt: Date.now(), submittedAt: null
+        registeredAt: Date.now(), betStartedAt: Date.now(), submittedAt: null
       };
       seat.memberId = id;
       seat.memberEnc = enc;
@@ -2148,12 +2282,15 @@ async function handleApi(req, res, url) {
 
     // 校验必须在 mutator 里做：只有读到「最新版本」才能判断是否真的重复提交。
     // 两台实例同时为一个玩家提交预测时，CAS 只允许一条提交成功，另一条重试后看到
-    // oddEven 已非空 → predict_duplicate，不可能出现后写覆盖先写。
+    // submittedAt 已非空 → predict_duplicate，不可能出现后写覆盖先写。
     const out = await store.mutate(ctx.session.id, (s) => {
       const p = s.players[pidPredict];
       if (!p) return { abort: { status: 400, body: { ok: false, code: 'predict_not_scanned' } } };
       if (s.number != null) return { abort: { status: 400, body: { ok: false, code: 'predict_closed' } } };
-      if (p.oddEven != null) return { abort: { status: 400, body: { ok: false, code: 'predict_duplicate' } } };
+      if (p.submittedAt != null) return { abort: { status: 400, body: { ok: false, code: 'predict_duplicate' } } };
+      if (betClosedFor(p)) {
+        return { abort: { status: 409, body: { ok: false, code: 'bet_closed', bet: betWindowOf(p) } } };
+      }
       // 同上：成功的写入视为「回到现场」，避免离开标记把人挡在名单外
       p.leftAt = null;
       p.oddEven = oddEven;
@@ -2187,22 +2324,31 @@ async function handleApi(req, res, url) {
     const pidPick = String(body.pid || '');
     if (!session.players[pidPick]) return json(res, 400, { ok: false, code: 'pick_not_scanned' });
 
-    const oe = body.oddEven;
-    const num = parseNumber0to9(body.number);
+    // 部分选择合法：只选单双、只选数字都可以，草稿里没选的那一项存 null。
+    // 两者都没选 = 没有可上报的内容，按参数不合法处理（删草稿走 DELETE）。
+    const oe = parseOptionalOddEven(body.oddEven);
+    const numRaw = parseOptionalNumber(body.number);
     const seq = Number(body.seq);
-    if (oe !== '单' && oe !== '双') return json(res, 400, { ok: false, code: 'pick_invalid_oe' });
-    if (num === null) return json(res, 400, { ok: false, code: 'pick_invalid' });
+    if (oe === null) return json(res, 400, { ok: false, code: 'pick_invalid_oe' });
+    if (numRaw === null) return json(res, 400, { ok: false, code: 'pick_invalid' });
+    if (oe === undefined && numRaw === undefined) {
+      return json(res, 400, { ok: false, code: 'pick_incomplete' });
+    }
+    const num = numRaw === undefined ? null : numRaw;
     if (!Number.isInteger(seq) || seq <= 0) return json(res, 400, { ok: false, code: 'seq_invalid' });
 
     if (session.number != null) {
       return json(res, 409, { ok: false, code: 'round_locked', number: session.number });
     }
     const self = session.players[pidPick];
-    if (self.oddEven != null) {
+    if (self.submittedAt != null) {
       return json(res, 409, {
         ok: false, code: 'already_submitted',
         submit: { oddEven: self.oddEven, number: self.number, submittedAt: self.submittedAt }
       });
+    }
+    if (betClosedFor(self)) {
+      return json(res, 409, { ok: false, code: 'bet_closed', bet: betWindowOf(self) });
     }
 
     const cur = draftOf(session.id, pidPick);
@@ -2215,12 +2361,12 @@ async function handleApi(req, res, url) {
       });
     }
 
-    const d = { oe, num, seq, at: Date.now() };
+    const d = { oe: oe === undefined ? null : oe, num, seq, at: Date.now() };
     putDraft(session.id, pidPick, d);
     publishDrafts(session.id, [{ pid: pidPick, draft: d, seq }]);
     return json(res, 200, {
       ok: true, accepted: true, seq,
-      draft: { oe, num, seq }, version: session.version, serverTime: Date.now()
+      draft: { oe: d.oe, num: d.num, seq }, version: session.version, serverTime: Date.now()
     });
   }
 
@@ -2241,8 +2387,11 @@ async function handleApi(req, res, url) {
       return json(res, 409, { ok: false, code: 'round_locked', number: session.number });
     }
     const selfDrop = session.players[pidDrop];
-    if (selfDrop.oddEven != null) {
+    if (selfDrop.submittedAt != null) {
       return json(res, 409, { ok: false, code: 'already_submitted' });
+    }
+    if (betClosedFor(selfDrop)) {
+      return json(res, 409, { ok: false, code: 'bet_closed', bet: betWindowOf(selfDrop) });
     }
 
     if (seq <= draftSeqOf(session.id, pidDrop)) {
@@ -2285,10 +2434,16 @@ async function handleApi(req, res, url) {
     const session = ctx.session;
 
     const pidSub = String(body.pid || '');
-    const oe = body.oddEven;
-    const num = parseNumber0to9(body.number);
-    if (oe !== '单' && oe !== '双') return json(res, 400, { ok: false, code: 'pick_invalid_oe' });
-    if (num === null) return json(res, 400, { ok: false, code: 'pick_invalid' });
+    // 部分选择也算参赛：两项可以只提交一项，没选的那一项按「未中」判定。
+    const oeRaw = parseOptionalOddEven(body.oddEven);
+    const numRaw = parseOptionalNumber(body.number);
+    if (oeRaw === null) return json(res, 400, { ok: false, code: 'pick_invalid_oe' });
+    if (numRaw === null) return json(res, 400, { ok: false, code: 'pick_invalid' });
+    if (oeRaw === undefined && numRaw === undefined) {
+      return json(res, 400, { ok: false, code: 'pick_incomplete' });
+    }
+    const oe = oeRaw === undefined ? null : oeRaw;
+    const num = numRaw === undefined ? null : numRaw;
 
     // 重放：同 key 已经成功过，直接回原结果（客户端可能没收到上一次响应）
     const receiptKey = session.id + '|' + session.round + '|' + pidSub;
@@ -2297,7 +2452,7 @@ async function handleApi(req, res, url) {
       const mine = session.players[pidSub];
       return json(res, 200, {
         ok: true, replay: true, version: session.version, counts: countChoices(session),
-        submit: mine && mine.oddEven != null
+        submit: mine && mine.submittedAt != null
           ? { oddEven: mine.oddEven, number: mine.number, submittedAt: mine.submittedAt }
           : { oddEven: receipt.oddEven, number: receipt.number, submittedAt: receipt.at }
       });
@@ -2309,7 +2464,7 @@ async function handleApi(req, res, url) {
       if (s.number != null) {
         return { abort: { status: 409, body: { ok: false, code: 'round_locked', number: s.number } } };
       }
-      if (p.oddEven != null) {
+      if (p.submittedAt != null) {
         return {
           abort: {
             status: 409,
@@ -2319,6 +2474,11 @@ async function handleApi(req, res, url) {
             }
           }
         };
+      }
+      // 倒计时结束即截止：到期后只能由服务端把「已选内容」自动提交，
+      // 客户端再发人工提交一律拒绝（含在途容差，见 betClosedFor）。
+      if (betClosedFor(p)) {
+        return { abort: { status: 409, body: { ok: false, code: 'bet_closed', bet: betWindowOf(p) } } };
       }
       // 能提交就说明人在现场：顺手撤销可能残留的离开标记（pagehide 与提交竞态、
       // 网络抖动导致的误上报），否则会出现「已提交但两端都看不到、锁定也不归档」。
@@ -2394,7 +2554,7 @@ async function handleApi(req, res, url) {
       // 只认玩家表里的 odd_even（= 已确认提交），内存草稿不参与任何计数；
       // 已离开的不算参与本轮，也就不累计老玩家轮次
       presentPlayers(s).forEach((p) => {
-        if (p.oddEven != null) {
+        if (p.submittedAt != null) {
           const idt = s.identities[p.id]
             || (s.identities[p.id] = { lastSeenRound: s.round, completedRounds: 0, enc: p.enc });
           idt.completedRounds = (idt.completedRounds || 0) + 1;
@@ -2578,8 +2738,9 @@ async function handleApi(req, res, url) {
         r.odd_even == null ? '' : r.odd_even,
         r.number == null ? '' : Number(r.number),
         r.submitted ? '是' : '否',
-        r.submitted ? (r.odd_even_hit ? '命中' : '未中') : '未提交',
-        r.submitted ? (r.number_hit ? '命中' : '未中') : '未提交',
+        // 部分提交：没选的那一项既不是「未提交」也不是「未中」，如实写「未选」
+        r.submitted ? (r.odd_even == null ? '未选' : (r.odd_even_hit ? '命中' : '未中')) : '未提交',
+        r.submitted ? (r.number == null ? '未选' : (r.number_hit ? '命中' : '未中')) : '未提交',
         fmtArchiveTime(r.registered_at),
         fmtArchiveTime(r.submitted_at),
         r.locked_by || '',
@@ -3290,6 +3451,11 @@ async function start() {
 
     await bootstrapSessions(); // 场次自举 / 读取（不再把状态装进内存表）
     await backfillArchives(); // 已锁定但未归档的轮次补写（幂等）
+
+    // 下注倒计时到期 → 自动提交：常驻定时器，只扫本地有草稿的场次（见 sweepAutoSubmit）。
+    // 单实例/多实例都安全：草稿可能被复制到多台，但真正落库由 store.mutate 的 CAS 去重。
+    const betTimer = setInterval(sweepAutoSubmit, AUTO_SUBMIT_TICK_MS);
+    if (betTimer.unref) betTimer.unref();
   } catch (e) {
     console.error('[db] 数据库初始化失败，应用无法启动:', e.message);
     console.error('  请确认 DATABASE_URL 已配置（Fly.io: fly secrets set DATABASE_URL=postgresql://user:pass@host:port/db）');

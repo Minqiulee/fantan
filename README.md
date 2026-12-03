@@ -20,6 +20,7 @@
 | 玩家登记 | 扫自己手上的会员二维码（默认前置摄像头），或手动输入二维码内容；同一内容重复扫幂等返回同一身份 |
 | 规则介绍 | 玩家登记成功后自动弹出玩法说明，10 秒倒计时（页面最底部细进度条 + 剩余秒数），点击任意处立即关闭；仅玩家端，同一身份每次登录只触发一次 |
 | 预测 | 点选即上报（500ms 合并、值变才发），大屏实时显示「待确认」；按「确认提交」才落库、不可修改；草稿只存进程内存，不落库、不推进版本号。数字范围 **0–9（含 0 和 9）**，`0` 按「双」判定 |
+| 下注倒计时 | 玩家本轮登记成功即开始 30 秒倒计时（`BET_WINDOW_MS` 可调），玩家端顶部实时显示剩余秒数与进度条；倒计时内可提交，提交后界面继续计时；到点仍未提交 → 服务端把「当前已选内容」自动提交（部分选择照原样提交）。玩家可只选单双或只选数字，未选的一部分开奖时按未中处理 |
 | 开奖 | 工作人员在员工端点选 0–9 并确认，确认即锁定，不可更改 |
 | 轮次 | 锁定后由工作人员手动开启新一轮，轮次号 +1 |
 | 场次 | 全集群并行 1–4 场；员工登录默认归属一场，可运行时新建 / 切换 / 关闭，状态按场次隔离，SSE 按场次分组推送 |
@@ -233,6 +234,13 @@ export DATABASE_URL='postgres://user:pass@db.example.com:5432/postgres?sslmode=r
 
 场次绑定的优先级高于一切入口参数：本地已有绑定（`oe_bind`）时，连 `?s=` 也不会把它切走；想换场次只能点「切换场次」→ 选场次 → 输口令。只有 1 场进行中时免口令，且仍会写入绑定，避免之后开出第二场时被判为「需要重选」。
 
+**下注倒计时（30 秒）**：玩家本轮登记成功即开始计时（`player.bet_started_at`，`BET_WINDOW_MS` 默认 30000ms）。玩家端顶部常驻一条窄带，显示剩余秒数与收缩进度条，最后 10 秒转红；提交成功后**界面继续计时**，直到归零或开奖。
+
+- 截止前可随时提交（人工点「确认提交」），两项可只选一项；提交后不可修改
+- 归零时若仍未提交：玩家端立刻把当前选择发一次 `/api/submit`，服务端每秒扫描一遍内存草稿并兜底自动提交（`sweepAutoSubmit`，容差 800ms 给在途请求）—— 两边都不会重复落库（`Idempotency-Key` + 已提交判定 + CAS）
+- 开奖判定逐项独立：没选的那一项按未中处理，不影响另一项；归档里 `submitted=true`、缺的那一项为 null、对应命中列为 false，对账 CSV 写「未选」
+- 倒计时机制部署前登记的历史行 `bet_started_at` 为 null：不显示倒计时、不限时，等到下一轮自然生效
+
 ### 6.4 工作人员端
 
 只有一件事：把这一场跑完。管理动作不在这一页。
@@ -422,11 +430,11 @@ CSV 用 UTF-8 BOM + CRLF，Excel 双击不乱码；列头顺序固定，见 7.3�
 | POST | `/api/session-select` | token(+场景口令) | `{token, sid, sessionPassword}` | 切换该员工会话的归属场次，不影响其他员工。`staff` 角色需 `sessionPassword` |
 | POST | `/api/session-close` | token | `{token, sid}` | 关闭场次：通知并断开该场玩家端、从玩家端列表移除、数据保留 |
 | POST | `/api/session-unlock` | — | `{sid, password}` 或 `{sid, auto:true}` | 玩家端选择 / 切换场次：校验口令，成功返回绑定令牌 `ut`（12 小时）。`auto` 仅在唯一进行中场次时可用 |
-| GET | `/api/state` | — | `?sid=&ut=&pid=`；大屏加 `&view=bigscreen` | 某场次的全量状态快照；带 `pid` 时额外返回该玩家的 `me`（含草稿）。`view=bigscreen` 返回大屏视图（开奖前也含每个人的选项与草稿），默认公开（`BIGSCREEN_PUBLIC=0` 时需员工 token） |
+| GET | `/api/state` | — | `?sid=&ut=&pid=`；大屏加 `&view=bigscreen` | 某场次的全量状态快照；带 `pid` 时额外返回该玩家的 `me`（含 `submitted`、草稿与下注窗口 `bet:{startedAt,endsAt,windowMs,remainMs,open}`；`bet=null` 表示倒计时机制之前的历史登记，不限时）。`view=bigscreen` 返回大屏视图（开奖前也含每个人的选项与草稿），默认公开（`BIGSCREEN_PUBLIC=0` 时需员工 token） |
 | POST | `/api/scan` | — | `{sid, ut, content, deviceId}` | 登记身份，返回 `{ok, pid, sid, seatNo, status:"known"}`。设备必须先通过 `/api/join` 占席位：未选座 → `403 seat_required`；同一会员换席位重扫 → `409 member_other_seat`；该席位本轮已有其他人 → `409 seat_member_conflict` |
-| PUT | `/api/pick` | — | `{sid, ut, pid, oddEven, number, seq}` | **临时选择（草稿）**：只写内存、不落库、不推进 `version`；`seq` 单调，更小的序号返回 `200 {accepted:false, ignored:"stale_seq"}` 而不是报错 |
+| PUT | `/api/pick` | — | `{sid, ut, pid, oddEven, number, seq}` | **临时选择（草稿）**：只写内存、不落库、不推进 `version`；`oddEven` 与 `number` **可只给一项**（部分选择，缺的一项存 null），两项都不给 → `400 pick_incomplete`；已过下注截止 → `409 bet_closed`；`seq` 单调，更小的序号返回 `200 {accepted:false, ignored:"stale_seq"}` 而不是报错 |
 | DELETE | `/api/pick` | — | `{sid, ut, pid, seq}` | 撤销草稿，同样按 `seq` 单调判定（删除也吃序号，避免旧请求复活选择） |
-| POST | `/api/submit` | — | 头 `Idempotency-Key`，体 `{sid, ut, pid, oddEven, number}` | **确认提交**：`oddEven` 为 `"单"` / `"双"`，`number` 为 0–9；同 key 重放返回 `200 {replay:true}`，异 key 已提交返回 `409 already_submitted` + 终态。**只有它才落库、才算参赛** |
+| POST | `/api/submit` | — | 头 `Idempotency-Key`，体 `{sid, ut, pid, oddEven, number}` | **确认提交**：`oddEven` 为 `"单"` / `"双"`，`number` 为 0–9，**两项可只给一项**（部分提交，另一项留空、开奖按未中）；超过下注截止 → `409 bet_closed`；同 key 重放返回 `200 {replay:true}`，异 key 已提交返回 `409 already_submitted` + 终态。**只有它才落库、才算参赛** |
 | POST | `/api/predict` | — | `{sid, ut, pid, oddEven, number}` | 老接口，保留兼容（重复提交 → `400 predict_duplicate`）；新前端一律用 `/api/submit` |
 | POST | `/api/leave` | — | `{sid, ut, pid, reason?}` | 玩家离开现场 / 登出：把该玩家移出所有实时名单、人数与统计（不删登记与已提交的预测）；幂等，重复上报不递增版本号；本轮已锁定时忽略（`ignored:true, locked:true`），名单冻结 |
 | POST | `/api/confirm` | token | `{token, sid, number, ackPending?}` | 锁定该场次本轮数字（唯一写入点，写后不可改）。本轮存在「已选但未确认」的草稿时必须带 `ackPending:true`，否则 `409 pending_confirm_required` + `counts` + `pending[]`；锁定后草稿全部作废 |
@@ -502,7 +510,9 @@ CSV 用 UTF-8 BOM + CRLF，Excel 双击不乱码；列头顺序固定，见 7.3�
 
 开奖后 `players[]` 才会补上每人的 `oddEven` 与 `number`；开奖前任何人都拿不到他人的预测内容。`version` 与 `round`、`players` 一样都是**该场次**的，各场次互不影响。
 
-`view=bigscreen`（默认公开，无需 token）换成大屏视图：多了 `"view": "bigscreen"`，`players[]` 在开奖前就带选项 —— `oe`/`num` 是**当前显示值**（已确认取提交值，未确认取草稿值），另有 `status`（`submitted`/`draft`/`none`）与 `draftOddEven`/`draftNumber`/`draftSeq`、`registeredAt`/`submittedAt`。`submitted` 只表示**已确认提交**，统计与归档只认它。
+`view=bigscreen`（默认公开，无需 token）换成大屏视图：多了 `"view": "bigscreen"`，`players[]` 在开奖前就带选项 —— `oe`/`num` 是**当前显示值**（已确认取提交值，未确认取草稿值），另有 `status`（`submitted`/`draft`/`none`）与 `draftOddEven`/`draftNumber`/`draftSeq`、`registeredAt`/`submittedAt`。`submitted` 只表示**已确认提交**（部分提交也算），统计与归档只认它；`oe`/`num` 之一为 `null` 表示那一项没选。
+
+玩家视角的 `me` 额外带 `submitted`（是否已提交，判定参赛唯一依据）与 `bet`（本轮下注窗口：`startedAt`/`endsAt`/`windowMs`/`remainMs`/`open`）。`bet` 的起点是**该玩家本轮登记成功的那一刻**，不是开场时间 —— 首轮可能在开场很久后才有人入场，按开场计时会让第一批玩家一进来就已截止。
 
 **两种视图的 `players[]` 都只含在场玩家**：已登出 / 已离开（`player.left_at` 非空）的人不会下发，`counts` 也不计入。大屏不再下发 `left`/`leftAt` 字段 —— 卡片消失就是离开，客户端不需要自己判断状态。
 
@@ -550,6 +560,8 @@ CSV 用 UTF-8 BOM + CRLF，Excel 双击不乱码；列头顺序固定，见 7.3�
 | `invalid_number` | 400 | 锁定数字不是 0–9 的整数 |
 | `pending_confirm_required` | 409 | 本轮存在「已选但未确认」的草稿，员工开奖未带 `ackPending`（返回 `counts` 与 `pending[]` 名单） |
 | `pick_invalid` / `pick_invalid_oe` / `seq_invalid` / `pick_not_scanned` | 400 | 草稿参数不合法：数字不是 0–9、单双不是「单/双」、序号非正整数、该 pid 未在本场次登记 |
+| `pick_incomplete` | 400 | 草稿与提交都没给任何内容（单双与数字皆缺）；只给一项是合法的部分选择 |
+| `bet_closed` | 409 | 已过该玩家的下注截止时间（登记 + `BET_WINDOW_MS` + 800ms 在途容差）；此后只能由服务端自动提交已选内容 |
 | `already_submitted` | 409 | 该玩家已确认提交，再次提交或改草稿被拒（返回 `submit` 终态，前端据此展示成功态） |
 | `round_locked` | 409 | 本轮已锁定，草稿与提交都关闭（返回 `number`） |
 | `idempotency_key_required` | 422 | `POST /api/submit` 缺 `Idempotency-Key` 或格式不合规（8–64 位 `A-Za-z0-9_-`） |
@@ -603,7 +615,7 @@ CSV 用 UTF-8 BOM + CRLF，Excel 双击不乱码；列头顺序固定，见 7.3�
 格式约定：
 
 - 时间列一律为运营时区（`ARCHIVE_TZ_OFFSET_MIN`）下的 `YYYY-MM-DD HH:mm:ss`，**不带偏移后缀**，跨时区使用请自行按列头口径换算
-- `是否提交`：`是` / `否`；`单双命中` / `数字命中`：`命中` / `未中` / `未提交`
+- `是否提交`：`是` / `否`（部分提交也是「是」）；`单双命中` / `数字命中`：`命中` / `未中` / `未选`（提交了但没选这一项）/ `未提交`
 - `锁定人`：该轮点「确认并锁定」的账号；两种口径都有此列，空值表示该行没有记录（历史数据）
 - `规则版本`：该轮所用规则（奖品四档 + 特殊数字）的版本号，取自该轮绑定的那一版（见 6.10）；空值 = 版本化之前的历史行，当时没有版本概念。同一场次内不同轮次的版本号可能不同（reset 会重绑最新版），跨场次也可能不同
 - **没有任何积分、总分、命中率列**：明细只给逐次匹配结果，跨场不做合并；某会员当天参与几场就看他有几行

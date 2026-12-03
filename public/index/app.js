@@ -103,8 +103,12 @@
       var raw = localStorage.getItem(draftStoreKey());
       if (!raw) return null;
       var d = JSON.parse(raw);
-      if (!d || !d.oe || d.num == null) return null;
-      return { oe: d.oe, num: Number(d.num), seq: Number(d.seq) || 0, round: Number(d.round) || 0 };
+      if (!d) return null;
+      // 部分选择合法：只选单双、只选数字都能存；两项都没有才算没有草稿
+      var oe = d.oe === '单' || d.oe === '双' ? d.oe : null;
+      var num = d.num == null || d.num === '' ? null : Number(d.num);
+      if (oe == null && num == null) return null;
+      return { oe: oe, num: num, seq: Number(d.seq) || 0, round: Number(d.round) || 0 };
     } catch (e) { return null; }
   }
 
@@ -331,7 +335,7 @@
     if (!sid) return 'pick';                   // 还没选场次（或本场已结束被清空）
     if (!seat) return 'seat';                  // 本机还没加入本场次（需选席位）
     if (!s || !s.me) return 'unreg';           // 未扫码（或新一轮）
-    if (s.me.oddEven == null) return 'ready';  // 已登记待预测
+    if (!s.me.submitted) return 'ready';       // 已登记待预测（部分选择也算已提交，见 me.submitted）
     if (!s.locked) return 'wait';              // 已预测等待开奖
     return 'done';                             // 已出结果
   }
@@ -344,6 +348,104 @@
     wait:  { cls: 'st-wait',  text: function () { return t('p_st_wait'); } },
     done:  { cls: 'st-done',  text: function () { return t('p_st_done'); } }
   };
+
+  /* ---------- 下注倒计时（顶部） ----------
+   * 起点由服务端给（me.bet：登记那一刻 + 窗口长度），本地只负责按秒画出来。
+   * 时钟用快照里的 serverTime 校准一次偏移，手机时间不准也不影响剩余秒数。
+   * 归零且还没提交 → 立刻把当前选择提交一次；服务端同一时刻也会兜底自动提交，
+   * 两边都有「已提交」保护，谁先到都只落一次。 */
+  var BET_TICK_MS = 200;
+  var betTimerId = 0;
+  var betClockSkew = 0;        // 服务端时间 - 本地时间
+  var betAutoKey = '';         // 已经为哪一轮做过「到点自动提交」
+
+  function betInfo() { return (state && state.me && state.me.bet) || null; }
+
+  function betRemainMs() {
+    var b = betInfo();
+    if (!b) return -1;
+    return Number(b.endsAt) - (Date.now() + betClockSkew);
+  }
+
+  /** 没有下注窗口（历史登记 / 未登记）不算截止：按老行为不限时 */
+  function betExpired() {
+    if (!betInfo()) return false;
+    return betRemainMs() <= 0;
+  }
+
+  function betReady() { return !!state && !state.locked && phase(state) === 'ready'; }
+
+  /** 顶部倒计时：只在「本轮已登记且还没开奖」时显示；提交后继续走，开奖后收起 */
+  function paintBetTimer() {
+    var box = $('betTimer');
+    if (!box) return;
+    var ph = phase(state);
+    var show = !!betInfo() && !(state && state.locked) && (ph === 'ready' || ph === 'wait');
+    box.classList.toggle('hidden', !show);
+    if (!show) { stopBetTick(); return; }
+    tickBetTimer();
+    if (!betTimerId) betTimerId = setInterval(tickBetTimer, BET_TICK_MS);
+  }
+
+  function stopBetTick() {
+    if (betTimerId) { clearInterval(betTimerId); betTimerId = 0; }
+  }
+
+  /** 截止后的界面态：按钮不可点 + 给出「已截止」说明。
+   *  必须在计时器里也调一次 —— 到点那一刻不一定会来 state（没有提交就没有落库变更），
+   *  只靠 render 恢复不了按钮状态。 */
+  function applyBetLockedUI() {
+    var ph = phase(state);
+    var closed = betExpired();
+    var btn = $('predBtn');
+    if (btn && ph === 'ready') btn.disabled = closed;
+    var hint = $('predClosed');
+    if (hint) hint.classList.toggle('hidden', !(ph === 'ready' && closed));
+  }
+
+  function tickBetTimer() {
+    var b = betInfo();
+    if (!b) return;
+    var remain = Math.max(0, betRemainMs());
+    var sec = Math.ceil(remain / 1000);
+
+    var num = $('betTimerNum');
+    if (num && num.textContent !== String(sec)) num.textContent = String(sec);
+
+    var fill = $('betTimerBar');
+    if (fill) {
+      var ratio = Math.max(0, Math.min(1, remain / (Number(b.windowMs) || 1)));
+      fill.style.transform = 'scaleX(' + ratio.toFixed(4) + ')';
+    }
+
+    var box = $('betTimer');
+    if (box) {
+      box.classList.toggle('expired', remain <= 0);
+      box.classList.toggle('urgent', remain > 0 && remain <= 10000);
+    }
+    var tag = $('betTimerTag');
+    if (tag) tag.classList.toggle('hidden', remain > 0);
+
+    if (remain <= 0) {
+      applyBetLockedUI();
+      if (betReady()) autoSubmitOnTimeout();
+    }
+  }
+
+  /** 归零：把界面上当前的（可能只是部分的）选择交上去 */
+  function autoSubmitOnTimeout() {
+    if (!state || !state.me || !sid || !pid) return;
+    var key = sid + '|' + state.round + '|' + state.me.id;
+    if (betAutoKey === key) return;
+    var oe = selOE, n = selNum;
+    if (!oe && n == null) {          // 界面还没恢复（例如刚刷新），用本地草稿兜底
+      var d = readLocalDraft();
+      if (d) { oe = d.oe; n = d.num; }
+    }
+    if (!oe && n == null) return;    // 一项都没选：没有可自动提交的内容
+    betAutoKey = key;
+    submitPrediction(oe || null, n == null ? null : n, true);
+  }
 
   /* ---------- 渲染 ---------- */
   function render() {
@@ -386,7 +488,8 @@
 
     // 提交成功后按钮会保持 disabled 防重复提交；下一轮重新登记时必须恢复可点，
     // 否则同一页面连玩多轮的玩家会卡在「选项都选了但按钮点不动」。
-    if (ph === 'ready') $('predBtn').disabled = false;
+    // 倒计时结束（服务端已关闭提交）则保持不可点：此时只剩自动提交。
+    applyBetLockedUI();
 
     // 切换态下给出「取消」出口，避免卡在选择界面
     var cancel = $('sessCancel');
@@ -397,12 +500,17 @@
     $('logoutBtn').classList.toggle('hidden', !pid || picking);
 
     if (ph === 'wait') {
+      // 部分提交：没选的那一项显示「未选」，不要输出 null / undefined
+      var oeTxt = s.me.oddEven == null ? t('p_notSelected') : oeText(s.me.oddEven);
+      var numTxt = s.me.number == null ? t('p_notSelected') : s.me.number;
       $('myPred').innerHTML =
-        '<div class="chip">' + esc(t('p_oeCol')) + ' <b>' + esc(oeText(s.me.oddEven)) + '</b></div>' +
-        '<div class="chip">' + esc(t('p_numCol')) + ' <b>' + esc(s.me.number) + '</b></div>';
+        '<div class="chip">' + esc(t('p_oeCol')) + ' <b>' + esc(oeTxt) + '</b></div>' +
+        '<div class="chip">' + esc(t('p_numCol')) + ' <b>' + esc(numTxt) + '</b></div>';
     }
 
     if (ph === 'done') renderResult(s);
+
+    paintBetTimer();
   }
 
   /* ---------- 席位选择（本机第一次加入本场次） ---------- */
@@ -515,13 +623,14 @@
     $('resultNum').textContent = n;
 
     var me = s.me;
-    // 单双命中：基于开奖数字的奇偶性判定，与语言/文案无关（避免「单/單」「双/雙」字形差异导致误判）
-    var oeHit = (me.oddEven === '单') === (n % 2 === 1);
-    var numHit = me.number === n;
+    // 命中判定逐项独立：没选的那一项（部分提交/未提交）直接按未中处理，
+    // 不能影响已经选对的那一项 —— 只选单双猜对就该拿到「只中单双」那一档。
+    var oeHit = me.oddEven != null && (me.oddEven === '单') === (n % 2 === 1);
+    var numHit = me.number != null && Number(me.number) === n;
     $('vOE').className = 'v ' + (oeHit ? 'hit' : 'miss');
-    $('vOEd').innerHTML = verdictHtml(oeText(me.oddEven), oeHit);
+    $('vOEd').innerHTML = verdictHtml(me.oddEven == null ? t('p_notSelected') : oeText(me.oddEven), oeHit);
     $('vNum').className = 'v ' + (numHit ? 'hit' : 'miss');
-    $('vNumd').innerHTML = verdictHtml(me.number, numHit);
+    $('vNumd').innerHTML = verdictHtml(me.number == null ? t('p_notSelected') : me.number, numHit);
 
     // 奖品档位按「两种猜测的命中组合」判定，四种情况一一对应（互斥、无优先级歧义）：
     //   都中 → both ｜ 只中数字 → number ｜ 只中单双 → oddeven ｜ 都没中 → miss
@@ -674,6 +783,8 @@
     if (s.session && s.session.status === 'closed') { onSessionClosed(); return; }
     $('connLost').classList.add('hidden');
     if (s.seats) seatList = s.seats;   // 席位占用随状态一起刷新（选座界面实时可见）
+    // 倒计时按服务端时钟算：校准本地偏移，避免手机时间不准导致秒数提前/滞后归零
+    if (s.serverTime) betClockSkew = Number(s.serverTime) - Date.now();
     var prevPh = state ? phase(state) : null;
     state = s;
     render();
@@ -1238,11 +1349,11 @@
       : { facingMode: opts.facingMode || DEFAULT_FACING };
 
     var scanCfg = {
-        fps: 10,
-        qrbox: function (vw, vh) {
+      fps: 10,
+      qrbox: function (vw, vh) {
         var s = Math.floor(Math.min(vw, vh) * QRBOX_PCT);
-          return { width: s, height: s };
-        },
+        return { width: s, height: s };
+      },
       aspectRatio: 1,
       // 预览没有做镜像，每帧正反解两次纯属浪费一半算力
       disableFlip: true
@@ -1438,11 +1549,16 @@
 
   /** 玩家改了一次选项：本地立刻记下，停手 DRAFT_DEBOUNCE_MS（250ms）后统一上报（连点只发最后一次）。
    *  必须立刻写本地 —— 这段时间里若来了别人的 state，resumeDraft 会拿本地和服务端比，
-   *  本地不更新就会被服务端的旧草稿盖回去（手快的人会看到选项跳回去）。 */
+   *  本地不更新就会被服务端的旧草稿盖回去（手快的人会看到选项跳回去）。
+   *  部分选择（只选了一项）同样上报：倒计时到点要按「当前已选内容」自动提交。 */
   function scheduleDraft() {
-    if (!sid || !pid || !selOE || selNum == null) return;
+    if (!sid || !pid) return;
+    if (!selOE && selNum == null) return;
+    if (betExpired()) return;          // 已截止：服务端不再收，别白跑一趟
     writeLocalDraft({
-      oe: selOE, num: selNum, seq: nextDraftSeq(), round: state ? state.round : 0
+      oe: selOE || null,
+      num: selNum == null ? null : selNum,
+      seq: nextDraftSeq(), round: state ? state.round : 0
     });
     if (draftTimer) clearTimeout(draftTimer);
     draftTimer = setTimeout(flushDraft, DRAFT_DEBOUNCE_MS);
@@ -1453,7 +1569,7 @@
    *  服务端更新 → 以服务端为准恢复界面。 */
   function resumeDraft(s) {
     if (!s || !s.me) return;
-    if (s.me.oddEven != null) { dropLocalDraft(); return; }   // 已提交，草稿作废
+    if (s.me.submitted) { dropLocalDraft(); return; }   // 已提交（含部分提交），草稿作废
     if (s.locked) return;
     var srv = s.me.draft || null;
     var loc = readLocalDraft();
@@ -1464,7 +1580,7 @@
 
     if (loc && (!srv || loc.seq > srv.seq)) {
       applyPickToUI(loc.oe, loc.num);
-      flushDraft(true);          // 立即补发，不等 debounce
+      if (!betExpired()) flushDraft(true);   // 立即补发，不等 debounce（已截止就别发了）
       return;
     }
     if (srv && (!loc || loc.seq <= srv.seq)) {
@@ -1475,6 +1591,7 @@
   /* ---------- 预测 ---------- */
   Array.prototype.forEach.call(document.querySelectorAll('.pair .opt'), function (b) {
     b.addEventListener('click', function () {
+      if (betExpired()) return;              // 已截止：选择不再上报，界面也不让改
       var next = b.getAttribute('data-oe');
       if (next === selOE) return;            // 值没变：不重发，也不闪一下
       selOE = next;
@@ -1482,12 +1599,13 @@
         x.classList.toggle('sel', x === b);
       });
       $('predErr').textContent = '';
-      if (selNum != null) scheduleDraft();
+      scheduleDraft();
     });
   });
 
   Array.prototype.forEach.call(document.querySelectorAll('#numGrid button'), function (b) {
     b.addEventListener('click', function () {
+      if (betExpired()) return;
       var next = parseInt(b.getAttribute('data-n'), 10);
       if (next === selNum) return;
       selNum = next;
@@ -1495,31 +1613,46 @@
         x.classList.toggle('sel', x === b);
       });
       $('predErr').textContent = '';
-      if (selOE) scheduleDraft();
+      scheduleDraft();
     });
   });
 
-  $('predBtn').addEventListener('click', function () {
-    if (submitting) return;
+  /**
+   * 提交预测（人工点按钮 / 倒计时到点自动提交共用）。
+   * 部分选择合法：oe 或 num 可以有一个是 null，提交体照原样发出去；
+   * auto=true 时用「自动提交」的提示文案，并在成功后立刻对齐状态。
+   */
+  function submitPrediction(oe, num, auto) {
+    if (submitting || !pid || !sid) return;
     $('predErr').textContent = '';
-    if (!selOE) { $('predErr').textContent = t('p_selOddEven'); return; }
-    if (selNum == null) { $('predErr').textContent = t('p_selNum'); return; }
+    if (!oe && num == null) {
+      if (!auto) $('predErr').textContent = t('p_selAny');
+      return;
+    }
+    if (betExpired() && !auto) {           // 人工点击但已截止：自动提交通道仍可走
+      $('predErr').textContent = t('p_err_bet_closed');
+      return;
+    }
     if (draftTimer) { clearTimeout(draftTimer); draftTimer = 0; }
     submitting = true; $('predBtn').disabled = true;
     // 提交体直接带上最终选择：即使草稿请求还在路上/失败了，确认提交也不会丢值
     fetch('/api/submit', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'Idempotency-Key': ensureIdemKey() },
-      body: JSON.stringify({ pid: pid, sid: sid, ut: ut, oddEven: selOE, number: selNum })
+      body: JSON.stringify({
+        pid: pid, sid: sid, ut: ut,
+        oddEven: oe || null,
+        number: num == null ? null : num
+      })
     }).then(function (r) { return r.json(); }).then(function (d) {
       if (d.ok) {
         dropLocalDraft();
         clearIdemKey();
-        toast(t('p_predSubmitting'), 'ok');
+        toast(auto ? t('p_autoSubmitted') : t('p_predSubmitting'), 'ok');
         poll();
         return;
       }
-      if (handleAuthFail(d)) { $('predBtn').disabled = false; return; }
+      if (handleAuthFail(d)) { $('predBtn').disabled = betExpired(); return; }
       // 换设备/超时重试：服务端已有提交 → 按成功处理，直接把状态拉齐
       if (d.code === 'already_submitted') {
         dropLocalDraft();
@@ -1527,20 +1660,25 @@
         poll();
         return;
       }
-      if (d.code === 'round_locked') {
+      // 已截止 / 已锁定：服务端会在同一时刻自动提交草稿，这里直接拉状态即可
+      if (d.code === 'round_locked' || d.code === 'bet_closed') {
         dropLocalDraft();
         poll();
         $('predErr').textContent = t('p_predClosed');
-        $('predBtn').disabled = false;
+        $('predBtn').disabled = true;
         return;
       }
       $('predErr').textContent = window.I18N.errCode(d.code, d, 'p_err_') || t('p_predSubmitFail');
-      $('predBtn').disabled = false;
+      $('predBtn').disabled = betExpired();
     }).catch(function () {
       // 结果未知（网络断了）：保留 idemKey，重试/重连时同 key 重放，不会重复落库
       $('predErr').textContent = t('p_scanNetErr');
-      $('predBtn').disabled = false;
+      $('predBtn').disabled = betExpired();
     }).finally(function () { submitting = false; });
+  }
+
+  $('predBtn').addEventListener('click', function () {
+    submitPrediction(selOE || null, selNum == null ? null : selNum, false);
   });
 
   /* ---------- 登出（清本机身份 + 通知服务端移出在场名单，保留场次绑定） ----------

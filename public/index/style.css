@@ -73,6 +73,47 @@
   .logout-btn { background:rgba(120,14,18,.30); border:1px solid rgba(255,132,120,.34); color:#ffcfc4; }
   .sess-btn:active, .logout-btn:active { transform:scale(.96); }
 
+  /* ---------- 下注倒计时（顶部） ---------- */
+  /* 只占一条窄带：数字是唯一需要被「看见」的东西，进度条负责表达「还剩多少」 */
+  .bet-timer {
+    margin:12px auto 0; width:100%; padding:8px 14px 9px;
+    border-radius:14px; background:rgba(18,3,4,.46);
+    border:1px solid rgba(240,198,130,.30);
+    -webkit-backdrop-filter:blur(8px); backdrop-filter:blur(8px);
+    box-shadow:0 6px 18px rgba(0,0,0,.26), inset 0 1px 0 rgba(255,214,150,.06);
+    transition:border-color .2s ease, background .2s ease;
+  }
+  .bt-head { display:flex; align-items:baseline; justify-content:center; gap:6px; }
+  .bt-lab { font-size:11px; letter-spacing:1.2px; color:var(--muted); }
+  .bt-num {
+    font-family:"DIN Alternate", "SF Mono", ui-monospace, monospace;
+    font-size:24px; font-weight:800; line-height:1; letter-spacing:.5px;
+    color:var(--gold-bright); text-shadow:0 0 12px rgba(255,196,110,.45);
+    min-width:2ch; text-align:center;
+  }
+  .bt-unit { font-size:11px; color:var(--muted); letter-spacing:.6px; }
+  .bt-tag {
+    font-size:10px; font-weight:700; letter-spacing:1px; padding:2px 8px; border-radius:99px;
+    color:#ffcfc4; background:rgba(120,14,18,.42); border:1px solid rgba(255,132,120,.4);
+  }
+  .bt-bar {
+    margin-top:7px; height:3px; border-radius:99px; overflow:hidden;
+    background:rgba(255,214,150,.12);
+  }
+  .bt-bar i {
+    display:block; height:100%; width:100%; transform-origin:left center;
+    background:linear-gradient(90deg, #ffe9bd, #ecbc6d 60%, #c99341);
+    box-shadow:0 0 10px rgba(255,190,90,.45);
+  }
+  /* 时间不多：整条变红，数字跟着闪，余光就能看见 */
+  .bet-timer.urgent { border-color:rgba(255,132,120,.5); background:rgba(74,8,10,.5); }
+  .bet-timer.urgent .bt-num { color:#ffb0a2; text-shadow:0 0 12px rgba(255,110,90,.5); }
+  .bet-timer.urgent .bt-bar i { background:linear-gradient(90deg,#ffb0a2,#e0503c); }
+  .bet-timer.expired { border-color:rgba(255,132,120,.34); opacity:.92; }
+  .bet-timer.expired .bt-num { color:#ff9c8c; }
+
+  .pred-closed { color:#ffb0a2; font-weight:600; }
+
   /* ---------- 品牌区 ---------- */
   .brand { text-align:center; margin:clamp(20px,4.2vh,42px) 0 0; }
   .brand-row { display:flex; align-items:center; justify-content:center; gap:9px; }
