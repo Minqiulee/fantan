@@ -11,36 +11,6 @@
 </head>
 <body>
 
-<!-- 装饰图案：只在背景与四角，全部由 CSS / SVG 绘制，不参与布局 -->
-<svg class="defs" aria-hidden="true" focusable="false">
-  <defs>
-    <linearGradient id="gold" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#f9e8bb"/>
-      <stop offset=".42" stop-color="#d5a552"/>
-      <stop offset=".72" stop-color="#9a6a23"/>
-      <stop offset="1" stop-color="#f3dda2"/>
-    </linearGradient>
-    <!-- 屏幕四角：回纹角花（一条方折螺旋，绕三圈半收在中心；外侧补一道细副线） -->
-    <symbol id="corner" viewBox="0 0 120 120">
-      <g fill="none" stroke="url(#gold)" stroke-linecap="square" stroke-linejoin="miter">
-        <path d="M34 34H104V104H56V56H86V86H68" stroke-width="2.6"/>
-        <path d="M46 46H92V92H68V68H80" stroke-width="1.1" opacity=".45"/>
-      </g>
-    </symbol>
-  </defs>
-</svg>
-
-<div class="frame" aria-hidden="true"></div>
-<div class="deco" aria-hidden="true">
-  <svg class="corner tl" viewBox="0 0 120 120"><use href="#corner"/></svg>
-  <svg class="corner tr" viewBox="0 0 120 120"><use href="#corner"/></svg>
-  <svg class="corner bl" viewBox="0 0 120 120"><use href="#corner"/></svg>
-  <svg class="corner br" viewBox="0 0 120 120"><use href="#corner"/></svg>
-  <img class="cloud cl" src="/assets/cloud-gold.webp" alt="">
-  <img class="cloud cr" src="/assets/cloud-gold.webp" alt="">
-  <i class="spark s1"></i><i class="spark s2"></i><i class="spark s3"></i>
-</div>
-
 <div class="board">
 
   <main class="stage" id="stage">

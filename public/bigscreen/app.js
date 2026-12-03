@@ -314,10 +314,13 @@
   }
 
   /** 能否铺环形：桌面 / 投屏直接铺；手机横屏虽然矮，但比两列网格更像那张桌子，也给环形；
-   *  只有竖屏和窄窗走网格（盘小到看不清时，环形就只剩一堆斜着的方块）。 */
+   *  只有竖屏和窄窗走网格（盘小到看不清时，环形就只剩一堆斜着的方块）。
+   *  竖屏必须先判掉：iPad 竖握宽度就过 820，会让下面那条「大屏」判据误判成环形，
+   *  椭圆被拉成长条、六个盘缩到四个角上，中间空一大片还出血。 */
   function isRing() {
     var w = window.innerWidth, h = window.innerHeight;
     if (w < 600) return false;
+    if (h > w) return false;
     if (w >= 820 && h >= 460) return true;
     return h >= 300 && w / h >= 1.6;
   }
@@ -352,7 +355,9 @@
       var ang = n === 1 ? 0 : angAtArc(ring, (i - (n - 1) / 2) * pitch);
       s.el.style.left = (cx + rx * Math.sin(ang)).toFixed(1) + 'px';
       s.el.style.top = (cy + ry * Math.cos(ang)).toFixed(1) + 'px';
-      s.el.style.setProperty('--rot', normalDeg(ang, rx, ry).toFixed(2) + 'deg');
+      // --pc-rot 是整块盘（盘体 / 牌面 / 键区 / 牌位）唯一的角度来源：
+      // 只写这一个变量，四层由 .pc 统一旋转，谁都不再自己算角度
+      s.el.style.setProperty('--pc-rot', normalDeg(ang, rx, ry).toFixed(2) + 'deg');
     }
   }
 
@@ -360,7 +365,7 @@
     slots.forEach(function (s) {
       s.el.style.left = '';
       s.el.style.top = '';
-      s.el.style.removeProperty('--rot');
+      s.el.style.removeProperty('--pc-rot');
     });
     // 网格里盘宽由列宽决定：等浏览器排完再量一次，字号（按 --sw 算）才跟得上
     requestAnimationFrame(function () {
@@ -440,12 +445,14 @@
     for (var i = 1; i <= 8; i++) {
       var c = document.createElement('span');
       c.setAttribute('data-n', String(i));
+      /* 键面上的「1羊…8羊」是 pad.webp 印在图上的，这里不再写任何文字：
+         格子只剩「压筹码 / 描边 / 打勾」三层可变标记，位置由 CSS 对齐到图上键位。
+         .kn / .ku 两个节点保留（结构不动、字号等 CSS 数值不动），只是空的。 */
       var cn = document.createElement('b');
       cn.className = 'kn';
-      cn.textContent = String(i);
       var cu = document.createElement('i');
       cu.className = 'ku';
-      cn.appendChild(cu);   // 单位后缀行内挂在数字上，两者自然同基线
+      cn.appendChild(cu);
       c.appendChild(cn);
       numWrap.appendChild(c);
       cellRefs.push(c);
@@ -460,7 +467,7 @@
   }
 
   /** 空席 = 一张没人动过的盘：整块压暗，不留提示文字
-   *  （牌面那两行「单数羊/双数羊」和键位上的单位仍要跟着语言走——空席也在盘面上摆着） */
+   *  （牌面那两行「单数羊/双数羊」仍要跟着语言走——空席也在盘面上摆着；键面文字由贴图自带） */
   function paintEmpty(card) {
     card.el.setAttribute('data-state', 'empty');
     // 空席没有会员号，牌位只留贵宾号
@@ -472,12 +479,7 @@
       o.lab.textContent = t(odd ? 'oeOddName' : 'oeEvenName');
       o.nums.textContent = t(odd ? 'oeOddNums' : 'oeEvenNums');
     });
-    var unit = t('sheepUnit');
-    card.refs.cells.forEach(function (el) {
-      el.classList.remove('sel', 'hit', 'mk');
-      var ku = el.querySelector('.ku');
-      if (ku) ku.textContent = unit;
-    });
+    card.refs.cells.forEach(function (el) { el.classList.remove('sel', 'hit', 'mk'); });
     card.sig = '';
     card.locked = false;
   }
@@ -550,7 +552,6 @@
     });
 
     // 数字八格：同一套规则（.mk 压筹码 / .sel 高亮 / .hit 打勾）
-    var unit = t('sheepUnit');
     card.refs.cells.forEach(function (el) {
       var nn = Number(el.getAttribute('data-n'));
       var mine = num !== null && nn === num;
@@ -558,8 +559,6 @@
       el.classList.toggle('mk', mine);
       el.classList.toggle('sel', mine && (!locked || hit));
       el.classList.toggle('hit', hit);
-      var ku = el.querySelector('.ku');
-      if (ku) ku.textContent = unit;
     });
 
     card.sig = sigOf(p);
