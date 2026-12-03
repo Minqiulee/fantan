@@ -250,26 +250,63 @@
   }
 
   /* ---------- 布局：环形（桌面） / 网格（窄屏） ----------
-   * 对着示意图的做法：六张盘沿一条大弧围住桌心，弧心挂本场结果。
-   *   1. 席位环是半个椭圆（圆心偏到屏幕上方，只露下半圈），盘面按该点的**外法线**转角：
-   *      盘的下沿朝外、牌位朝桌心，一圈盘才像搁在同一张桌沿上。
+   * 对着示意图的做法：六张盘沿桌沿围半圈，弧心挂本场结果。
+   *   1. 席位环不是另立一条椭圆，而是**桌沿金线那条椭圆往里缩一档**：
+   *      圆心、rx、ry 全部由 --tbl-* 那套参数（tcyK / trxK / tryK）算出来，
+   *      所以窗口缩放、换分辨率、浏览器缩放时，席位与桌沿永远同一弧度、同一条线。
+   *      盘心到金线的法向距离固定为盘宽的一个系数，弧线上每张盘到桌沿的缺口等宽。
+   *   2. 盘面按该点的**外法线**转角：盘的下沿朝外、牌位朝桌心，一圈盘才像搁在同一张桌沿上。
    *      转角只取法线的一半多（rotK），转满了盘面就横躺，投屏远看一个字都认不出。
-   *   2. 盘宽由弧长反推：相邻盘的弧长必须大于盘宽，席位再多也不会叠。
-   *   3. 桌沿、绒面、内圈金线都由 --tbl-* 画出，和席位环同一套几何。
+   *   3. 盘宽由弧长反推：相邻盘的弧长必须大于盘宽，席位再多也不会叠。
+   *   4. 桌沿铜条由 --tbl-* 画出，和席位环同一套几何 —— 别在这里另写一套百分比。
    */
   var GEO = {
-    span: 68,        // 席位弧的半角（度）
+    span: 74,        // 席位弧的半角（度），从正下方沿金线量起；下半圈是 ±90°
     rotK: .60,       // 盘面转角 = 外法线 × K
     rotMax: 34,      // 转角封顶
     gap: .30,        // 相邻盘之间的缝（相对盘宽）：盘是斜着的，包围盒比盘宽大不少
     cardW: .145,     // 盘宽上限（视口宽的比例）
     cardH: .27,      // 盘宽上限（视口高的比例）
-    cxK: .5, cyK: -.06, rxK: .425, ryK: .76,  // 席位环椭圆
-    tcyK: .47, trxK: .53, tryK: .475           // 桌沿椭圆
+    rimK: .870,      // 席位基准线 = 桌沿铜条的**内沿**（CSS 里暗槽起于 87.1%）
+    seatInset: .66,  // 第二遍估弧长时的内缩量（盘宽的倍数）；最终内缩按各盘的转角现算
+    rimGap: .10,     // 盘外角到铜条内沿的缺口（盘宽的倍数）
+    tcyK: .40, trxK: .53, tryK: .511          // 桌沿椭圆（= .rim 的 --tbl-*）
   };
 
-  /** 椭圆弧的累计弧长表（正下方 0 → 正上方 π）：把「等弧长」反查回角度。
-   *  按等弧长排，扁椭圆上两端的盘间距才不会挤在一起。 */
+  /** 桌沿铜条内沿的椭圆：与 pushTableVars 写进 --tbl-* 的是同一个盒子，半径按内沿收一档。
+   *  席位环就挂在这条线上 —— 只要 --tbl-* 变，席位跟着变，不会有第二处写死的坐标。
+   *  注意：这条线是铜条的**内沿**（87%），不是亮芯（89.4%）。盘要落在这条线的里面，
+   *  才不会啃到铜条的暗槽和亮芯。 */
+  function rimEllipse(W, H) {
+    return {
+      cx: W * .5,
+      cy: H * GEO.tcyK,
+      rx: W * GEO.trxK * GEO.rimK,
+      ry: H * GEO.tryK * GEO.rimK
+    };
+  }
+
+  /** 从正下方起、单侧 deg 度所对应的弧长（在累计表里按角度插值取） */
+  function arcAt(ring, deg) {
+    var t = clampNum(deg, 0, 180) / 180 * ring.step;
+    var i = Math.floor(t), f = t - i, j = Math.min(i + 1, ring.step);
+    return ring.cum[i] + (ring.cum[j] - ring.cum[i]) * f;
+  }
+
+  /** 参数角 → 席位环上的点（相对椭圆中心）。
+   *  inset 沿法线往里推，所以整条环与金线的距离处处相等 —— 这就是「曲率一致」。 */
+  function ringPoint(ang, rx, ry, inset) {
+    var nx = Math.sin(ang) / rx, ny = Math.cos(ang) / ry;
+    var nl = Math.hypot(nx, ny) || 1;
+    return {
+      x: rx * Math.sin(ang) - inset * nx / nl,
+      y: ry * Math.cos(ang) - inset * ny / nl
+    };
+  }
+
+  /** 椭圆（可按法线内缩 inset）的累计弧长表（正下方 0 → 正上方 π）：把「等弧长」反查回角度。
+   *  按等弧长排，扁椭圆上两端的盘间距才不会挤在一起；inset 用的是同一条法线，
+   *  所以表里的点就是席位环上的点，和 ringPoint 完全重合。 */
   function arcTable(rx, ry, inset) {
     var STEP = 360, cum = new Float64Array(STEP + 1), i;
     var px = 0, py = 0;
@@ -282,7 +319,7 @@
       if (i) cum[i] = cum[i - 1] + Math.hypot(x - px, y - py);
       px = x; py = y;
     }
-    return { cum: cum, step: STEP, perim: cum[STEP] * 2 };
+    return { cum: cum, step: STEP };
   }
 
   /** 弧长（带符号，正=右半圈）反查极角 */
@@ -306,7 +343,7 @@
     return clampNum(deg * GEO.rotK, -GEO.rotMax, GEO.rotMax);
   }
 
-  /** 桌面（桌沿 / 内圈金线）跟着视口走：宽度、圆心、半径都写进 --tbl-* */
+  /** 桌面（桌沿铜条）跟着视口走：宽度、圆心、半径都写进 --tbl-* */
   function pushTableVars(W, H) {
     stageEl.style.setProperty('--tbl-cy', (H * GEO.tcyK).toFixed(0) + 'px');
     stageEl.style.setProperty('--tbl-w', (W * GEO.trxK * 2).toFixed(0) + 'px');
@@ -338,26 +375,43 @@
     pushTableVars(W, H);
     if (!n) return;
 
-    var cx = W * GEO.cxK, cy = H * GEO.cyK;
-    var rx = W * GEO.rxK, ry = H * GEO.ryK;
-    var ring = arcTable(rx, ry, 0);
-    var avail = ring.perim * GEO.span / 180;
+    // 桌沿金线 = 席位的基准曲线；下面所有坐标都从它推，没有写死的像素
+    var rim = rimEllipse(W, H);
 
-    // 盘宽：不超过视口比例上限，也不能超过相邻两席的弧长
-    var swFit = n > 1 ? avail / (n - 1) / (1 + GEO.gap) : Math.min(W, H) * .46;
-    var sw = Math.max(40, Math.min(W * GEO.cardW, H * GEO.cardH, swFit));
-    var pitch = n > 1 ? Math.max(sw * (1 + GEO.gap), avail / (n - 1)) : 0;
+    /* 盘宽与内缩互相咬着：内缩量按盘宽给，盘宽又按（内缩后的）弧长给。
+       先按金线本身量一遍拿到盘宽，再按盘宽回缩一档；两遍即收敛
+       （第二遍弧长变化不到 3%，肉眼看不出来，也不必迭代到死）。 */
+    var inset = 0, ring = null, avail = 0, sw = 0, pitch = 0;
+    for (var pass = 0; pass < 2; pass++) {
+      ring = arcTable(rim.rx, rim.ry, inset);
+      avail = arcAt(ring, GEO.span) * 2;
+      var swFit = n > 1 ? avail / (n - 1) / (1 + GEO.gap) : Math.min(W, H) * .46;
+      sw = Math.max(40, Math.min(W * GEO.cardW, H * GEO.cardH, swFit));
+      pitch = n > 1 ? Math.max(sw * (1 + GEO.gap), avail / (n - 1)) : 0;
+      // 内缩也封顶：矮屏上桌沿本来就很扁，再往里推就翻到圆心另一侧了
+      inset = Math.min(sw * GEO.seatInset, rim.rx * .55, rim.ry * .55);
+    }
+
+    /* 盘是斜的，包住它的方框在法线上比盘宽伸出去一截（端部转到 34° 时是 .69 倍盘宽）。
+       所以盘心到金线的距离要按各自的转角补：补完之后，每张盘的**外角**到金线的缺口
+       处处等宽，端部不会啃进金线、底部也不会缩得太里面。 */
+    var gapPx = sw * GEO.rimGap;
 
     seatsEl.style.setProperty('--sw', sw.toFixed(1) + 'px');
 
     for (var i = 0; i < n; i++) {
-      var s = slots[i];
+      // 等弧长落位：相邻两盘的弧线距离相同，扁椭圆两端也不会挤
       var ang = n === 1 ? 0 : angAtArc(ring, (i - (n - 1) / 2) * pitch);
-      s.el.style.left = (cx + rx * Math.sin(ang)).toFixed(1) + 'px';
-      s.el.style.top = (cy + ry * Math.cos(ang)).toFixed(1) + 'px';
+      var rot = normalDeg(ang, rim.rx, rim.ry);
+      var rad = Math.abs(rot) * Math.PI / 180;
+      var ext = sw * .5 * (Math.abs(Math.cos(rad)) + Math.abs(Math.sin(rad)));
+      var p = ringPoint(ang, rim.rx, rim.ry, Math.min(ext + gapPx, rim.rx * .55, rim.ry * .55));
+      var s = slots[i];
+      s.el.style.left = (rim.cx + p.x).toFixed(1) + 'px';
+      s.el.style.top = (rim.cy + p.y).toFixed(1) + 'px';
       // --pc-rot 是整块盘（盘体 / 牌面 / 键区 / 牌位）唯一的角度来源：
       // 只写这一个变量，四层由 .pc 统一旋转，谁都不再自己算角度
-      s.el.style.setProperty('--pc-rot', normalDeg(ang, rx, ry).toFixed(2) + 'deg');
+      s.el.style.setProperty('--pc-rot', rot.toFixed(2) + 'deg');
     }
   }
 

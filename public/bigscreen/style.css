@@ -1,7 +1,8 @@
 /* bigscreen —— 现场投屏：一张铺开的赌桌，六张投注盘沿桌沿围半圈，桌心挂本场结果。
    分三层看：
      1. 底：绒布胎（felt.jpg）+ 顶光 + 暗角，无边框、无角饰、无贴图装饰
-     2. 桌：椭圆形桌沿与内圈金线（felt，尺寸由 JS 按视口算出）
+     2. 桌：一条有厚度的鎏金桌沿（.rim，尺寸由 JS 按视口算出）—— 没有内圈金线了，
+        参考图里桌心是干净的纯绒面，多一道线圈反而会从盘底下穿过去
      3. 内容：席位（.seat > .pc 投注盘）+ 弧心牌匾 + 页脚一条状态
    盘体仍是 assets/pad.webp，单双牌面与羊头筹码的图形逻辑与玩家端一致，这部分不动。 */
 :root {
@@ -50,117 +51,80 @@ body {
 .board { position: relative; z-index: 2; height: 100%; display: flex; flex-direction: column; }
 .stage { position: relative; flex: 1; min-height: 0; }
 
-/* ---------- 桌：桌沿 + 内圈金线 ----------
-   --tbl-* 由 JS 按视口写死（不是百分比）：桌沿与席位环共一套几何，盘外沿到金线才等宽。 */
-.felt { position: absolute; inset: 0; pointer-events: none; }
-/* 桌面的顶光：光池压在桌心偏上（牌匾那一段），往下衰减到黑。
-   原先两团大面积暖光铺满桌心，桌面比盘面还亮，盘就被"洗"平了。 */
+/* ---------- 桌：桌沿（一条鎏金铜条） ----------
+   --tbl-* 由 JS 按视口写死（不是百分比）：桌沿与席位环共一套几何，盘外沿到金线才等宽。
+   层级（重要）：.felt 自成层叠上下文，内部顺序是 顶光(::before) → 暗角(::after) → 桌沿(.rim)。
+   桌沿必须压在暗角**上面** —— 暗角是给桌心收边用的，一旦盖到金线，底部那条金边就会被
+   压成灰褐色（改之前实测最亮像素只有 #595447 / rgb(89,84,71)），金线等于废掉。 */
+.felt { position: absolute; inset: 0; z-index: 0; pointer-events: none; }
+/* 桌面的顶光：光池压在桌心偏上（牌匾那一段），往下衰减到黑。 */
 .felt::before {
-  content: ""; position: absolute; inset: 0;
+  content: ""; position: absolute; inset: 0; z-index: 0;
   background:
     radial-gradient(38% 26% at 50% 7%, rgba(255, 200, 142, .17), transparent 74%),
     radial-gradient(64% 42% at 50% 30%, rgba(255, 154, 84, .07), transparent 76%);
 }
-/* 桌沿到桌心的暗角：远端不再是"整片压黑"，改成四周收边，桌心自然沉下去 */
+/* 桌沿到桌心的暗角：远端不再是"整片压黑"，改成四周收边，桌心自然沉下去。
+   这层在 .rim 之下，所以不再吃桌沿的亮度。 */
 .felt::after {
-  content: ""; position: absolute; inset: 0;
+  content: ""; position: absolute; inset: 0; z-index: 1;
   background:
     radial-gradient(106% 104% at 50% 40%, transparent 38%, rgba(3, 3, 5, .34) 70%, rgba(2, 2, 3, .76) 100%),
     linear-gradient(180deg, transparent 64%, rgba(2, 2, 3, .40) 100%);
 }
+/* 桌沿本体：照着参考图的环形元素拆，只留它的**三段结构**，不加任何光效。
+   参考图（1336×746）上逐像素量出来的断面，从桌内往外：
+     ~14px 金色压条（上沿一道近白高光，往下渐深到琥珀）
+      ~2px 暗线（压条底下的投影缝）
+     ~20px 红绒包布（桌沿外侧那圈包布，颜色偏砖红，往下压暗）
+     之后才是背景
+   换算成半径比例（半径 = .9×桌沿盒的一半高）就是下面这串 stop。
+   三条要求：边界要**硬**（相邻 stop 不超过 0.4%，约 1–2px，不能拖出光晕）；
+   断面里只有亮/暗两级，不做泛光；金边外面那圈红是要的，它是"层次"，不是光。
+   —— 内沿（86.95% 那道硬边）是 JS 里 rimK=.870 的那条线，盘按它内缩排；
+      改这些百分比时，app.js 的 GEO.rimK 要一起改。 */
 .felt .rim {
-  position: absolute; left: 50%; top: var(--tbl-cy, 47%); transform: translate(-50%, -50%);
-  width: var(--tbl-w, 106%); height: var(--tbl-h, 95%);
-  border-radius: 50%;
-  /* 一圈从内到外：台面暗影 → 绒布收边 → 暗边 → **一道窄金高光** → 金 → 深琥珀 → 暗线 → 桌沿木色 → 融进背景。
-     参考图的金线其实是一道很窄的热线（底色 746px 高时只有 8px），两侧各压一层暗铜；
-     之前那版把亮芯做到 3.7% 半径（近 20px），在暗底上就是一条糊的奶油带。 */
+  position: absolute; left: 50%; top: var(--tbl-cy, 40%); transform: translate(-50%, -50%);
+  width: var(--tbl-w, 106%); height: var(--tbl-h, 102.2%);
+  border-radius: 50%; z-index: 2;
   background: radial-gradient(closest-side,
-    rgba(0, 0, 0, 0) 0%,
-    rgba(0, 0, 0, .34) 81%,
-    rgba(92, 14, 20, .62) 86%,
-    rgba(44, 8, 11, .92) 88.6%,
-    rgba(214, 168, 100, .98) 89.3%,
-    rgba(255, 243, 206, 1) 89.9%,
-    rgba(252, 226, 166, 1) 90.5%,
-    rgba(224, 176, 96, 1) 91.2%,
-    rgba(150, 98, 34, .97) 92%,
-    rgba(68, 28, 10, .95) 92.9%,
-    rgba(120, 25, 29, .70) 94.4%,
-    rgba(82, 17, 23, .40) 96.2%,
-    rgba(40, 7, 11, .08) 100%);
-  box-shadow:
-    inset 0 0 4.4em rgba(0, 0, 0, .38),
-    /* 金线自身的两重外发光：一圈紧贴的暖光 + 一圈大范围的红金晕 */
-    0 0 1.6em rgba(255, 190, 100, .24),
-    0 0 4em rgba(255, 144, 62, .14);
+    rgba(255, 236, 190, 0) 0%,
+    rgba(255, 236, 190, 0) 86.95%,  /* 硬边：金条内沿直接起，不铺光晕 */
+    rgba(255, 242, 198, 1) 87.15%,  /* 内沿高光：唯一的一条亮线 */
+    rgba(250, 214, 132, 1) 87.5%,
+    rgba(244, 192, 96, 1) 88.2%,    /* 金面大体是平的，只在靠下处缓慢加深 */
+    rgba(240, 186, 90, 1) 89.2%,
+    rgba(232, 176, 80, 1) 90.2%,
+    rgba(214, 158, 66, 1) 90.7%,
+    rgba(150, 94, 26, 1) 90.95%,
+    rgba(84, 44, 11, 1) 91.15%,     /* 压条底下的暗线 */
+    rgba(108, 40, 26, 1) 91.55%,    /* 红绒包边（桌沿侧面那一圈） */
+    rgba(120, 44, 30, 1) 93%,
+    rgba(114, 41, 27, 1) 94.6%,
+    rgba(96, 33, 23, 1) 95.8%,
+    rgba(62, 20, 15, 1) 96.3%,
+    rgba(22, 6, 6, 1) 96.55%,       /* 收口：1px 硬边切到暗处，不做红晕 */
+    rgba(8, 2, 3, 0) 96.85%);
 }
-/* 金线的方向光：灯在上方，所以桌沿顶部最亮、两侧往下退、底部沉进暗里。
-   压暗和提亮分成两层：压暗那层用宽 mask（连暗边一起压，断面不散），
-   提亮那层只罩住金芯那一圈（否则一层白把 86–96% 的五档断面抹平，金线就成了糊的亮带）。 */
+/* 方向光：只做"顶部略暗、底部略亮"这一档，幅度压到 .3 以内 ——
+   放大就成了打光/发光，与"干净"冲突。金色本身已经带明暗，这里只补一点点方位感。 */
 .felt .rim::before {
   content: ""; position: absolute; inset: 0; border-radius: 50%; pointer-events: none;
-  /* conic 从 12 点顺时针：顶端不动（镜面感留着），两侧缓降，正下方压到最暗但不压死——
-     压成纯黑桌沿就没了轮廓，留一层暗铜色才读得出"这是一张桌子" */
   background: conic-gradient(from 0deg at 50% 50%,
-    rgba(6, 4, 5, 0) 0deg,
-    rgba(6, 4, 5, .04) 26deg,
-    rgba(6, 4, 5, .20) 56deg,
-    rgba(6, 4, 5, .34) 86deg,
-    rgba(6, 4, 5, .42) 120deg,
-    rgba(6, 4, 5, .46) 152deg,
-    rgba(6, 4, 5, .46) 208deg,
-    rgba(6, 4, 5, .42) 240deg,
-    rgba(6, 4, 5, .34) 274deg,
-    rgba(6, 4, 5, .20) 304deg,
-    rgba(6, 4, 5, .04) 334deg,
-    rgba(6, 4, 5, 0) 360deg);
-  -webkit-mask: radial-gradient(closest-side, transparent 86.4%, #000 88%, #000 99.4%, transparent 100%);
-  mask: radial-gradient(closest-side, transparent 86.4%, #000 88%, #000 99.4%, transparent 100%);
-}
-/* 金芯上的补光：牌匾挡住正上方，能看见的亮段其实落在两侧肩位（约 ±48°），
-   所以把最亮的一段摆到肩上，顶端只留一枚小的近白镜面点。 */
-.felt .rim::after {
-  content: ""; position: absolute; inset: 0; border-radius: 50%; pointer-events: none;
-  background:
-    radial-gradient(16% 7% at 50% 1.5%, rgba(255, 253, 242, .62), rgba(255, 234, 186, .18) 48%, transparent 76%),
-    conic-gradient(from 0deg at 50% 50%,
-      rgba(255, 240, 204, .10) 0deg,
-      rgba(255, 232, 186, .28) 24deg,
-      rgba(255, 242, 206, .46) 46deg,
-      rgba(255, 234, 190, .28) 70deg,
-      rgba(255, 228, 176, .06) 96deg,
-      transparent 128deg,
-      transparent 232deg,
-      rgba(255, 228, 176, .06) 264deg,
-      rgba(255, 234, 190, .28) 290deg,
-      rgba(255, 242, 206, .46) 314deg,
-      rgba(255, 232, 186, .28) 336deg,
-      rgba(255, 240, 204, .10) 360deg);
-  -webkit-mask: radial-gradient(closest-side, transparent 88.8%, #000 89.4%, #000 92.2%, transparent 93%);
-  mask: radial-gradient(closest-side, transparent 88.8%, #000 89.4%, #000 92.2%, transparent 93%);
-}
-/* 内圈双金线 + 連珠纹：把"盘围一圈"读成同一张桌子，也让桌心更像一张中式圆桌 */
-.felt .arc {
-  position: absolute; left: 50%; top: var(--tbl-cy, 47%); transform: translate(-50%, -50%);
-  width: calc(var(--tbl-w, 106%) * .855); height: calc(var(--tbl-h, 95%) * .815);
-  border-radius: 50%;
-  border: 1.5px solid rgba(240, 200, 124, .30);
-  box-shadow:
-    inset 0 0 3.4em rgba(0, 0, 0, .26),
-    0 0 1.2em rgba(255, 186, 92, .10);
-}
-/* 内圈再收一道细金线（离主内线 8px），双线才好读成"描金" */
-.felt .arc::after {
-  content: ""; position: absolute; inset: 8px;
-  border-radius: 50%;
-  border: 1px solid rgba(232, 190, 118, .18);
-}
-/* 連珠：一圈小圆点，压在双金线之间，最淡的一层 */
-.felt .arc::before {
-  content: ""; position: absolute; inset: 3px;
-  border-radius: 50%;
-  border: 2.5px dotted rgba(238, 198, 124, .22);
+    rgba(20, 11, 4, .22) 0deg,
+    rgba(20, 11, 4, .19) 30deg,
+    rgba(20, 11, 4, .12) 62deg,
+    rgba(20, 11, 4, .05) 94deg,
+    rgba(20, 11, 4, 0) 126deg,
+    rgba(20, 11, 4, 0) 152deg,
+    rgba(20, 11, 4, 0) 208deg,
+    rgba(20, 11, 4, 0) 234deg,
+    rgba(20, 11, 4, .05) 266deg,
+    rgba(20, 11, 4, .12) 298deg,
+    rgba(20, 11, 4, .19) 330deg,
+    rgba(20, 11, 4, .22) 360deg);
+  -webkit-mask: radial-gradient(closest-side, transparent 86.6%, #000 87.1%, #000 99%, transparent 99.8%);
+  mask: radial-gradient(closest-side, transparent 86.6%, #000 87.1%, #000 99%, transparent 99.8%);
 }
 
 /* ---------- 席位 ---------- */
