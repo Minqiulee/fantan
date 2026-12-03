@@ -1,12 +1,17 @@
-/* bigscreen 页面逻辑 —— 自原 bigscreen.html 内联 <script> 原样抽出 */
+/* bigscreen 页面逻辑
+ *
+ * 数据流（公开访问，无登录门）：
+ *   打开即连 → /api/sessions 取进行中场次 → SSE /api/stream?view=bigscreen
+ * 服务端每次状态变更都用同一套 commitSession 广播全量快照（带场次版本号），
+ * 这里按 version 丢弃过期帧、按 pid 做增量 diff，所以不会出现重复卡片或陈旧选项。
+ *
+ * 渲染只有两块：沿环形铺开的投注盘（.seat > .pc）与弧心的本场结果（.plaque）。
+ * 布局分两套（见 layout）：能铺开时走环形，窄屏 / 竖屏改网格。
+ */
 (function () {
   'use strict';
-  /* 大屏数据流（公开访问，无登录门）：
-   *   开场即连 → /api/sessions 取进行中场次 → SSE /api/stream?view=bigscreen
-   * 带 ?token=（从员工端跳转）时顺手用上，可回看已关闭场次；不带也照常显示。
-   * 服务端每次状态变更都用同一套 commitSession 广播全量快照（带场次版本号），
-   * 这里按 version 丢弃过期帧、按 pid 做增量 diff，所以不会出现重复卡片或陈旧选项。 */
-  var TOKEN_KEY = 'oe_bigscreen_token';
+
+  var TOKEN_KEY = 'oe_bigscreen_token';   // 仅存放从管理界面带来的员工令牌
   var SID_KEY = 'oe_bigscreen_sid';
 
   var token = '';
@@ -43,39 +48,26 @@
 
   var lastVersion = -1;   // 已应用的最新场次版本号（小于它的帧直接丢弃）
   var curRound = null;    // 当前轮次（变化即视为新一轮，整屏清空重来）
-  var hasBaseline = false;// 是否已经渲染过首帧（首帧不产生「加入」动态）
 
-  var cards = new Map();  // pid -> 该玩家所在的盘面 { el, refs, sig, ... }
-  var slots = [];         // 铺开的席位（按席号升序）{ el, tag, card, pid, ang, no }
+  var cards = new Map();  // pid -> 该玩家所在的盘面 { el, refs, sig, locked }
+  var slots = [];         // 铺开的席位（按席号升序）{ el, tag, card, pid, no }
   var seatKey = '';       // 当前铺开的号段（"1,2,3,5,6,8"），变了才重建
-  var events = [];        // 最近动态（只保留 8 条，够看就行）
-  /* pid → 脱敏 ID（`****123`）的本地缓存。
-   * 动态栏只认 maskedId：pid 是 m_ 开头的盲索引，跨场次稳定，摆到公屏上就是长期身份档案。
-   * 缓存是必需的：人一离场，快照里就没有他了，而「离开」那条动态还得把他的号写出来。 */
-  var maskCache = new Map();
-
-  /** 记下/更新某个 pid 的展示名（只在服务端给了 maskedId 时才记） */
-  function rememberMask(p) {
-    if (p && p.id && p.maskedId) maskCache.set(p.id, p.maskedId);
-  }
-
-  /** pid → 屏上能写的名字。拿不到 maskedId 就退回全遮，绝不回落成 pid。 */
-  function maskOf(pid) { return maskCache.get(pid) || '****'; }
 
   var t = window.I18N.t;
   var $ = function (id) { return document.getElementById(id); };
   var seatsEl = $('seats');
+  var stageEl = $('stage');
+  var boardEl = document.querySelector('.board');
+  var drawBox = $('drawBox');
+  var drawNum = $('drawNum');
 
   /* ---------- 语言：大屏只提供繁体 / 简体两种中文 ----------
-   * locales 白名单交给 init：页面上不会出现第三种语言，历史存档过 en-US 也会被拉回中文
-   * （否则本机在管理界面选过英文，大屏开出来就是英文）。
-   * 两种语言用顶栏右侧那枚胶囊按钮互切：nextLocale 只在白名单内循环，两项即互为「另一个」。 */
+   * locales 白名单交给 init：页面上不会出现第三种语言，历史存档过 en-US 也会被拉回中文。
+   * 两种语言用页脚那枚胶囊按钮互切：nextLocale 只在白名单内循环，两项即互为「另一个」。 */
   window.I18N.init({ storageKey: 'oe_i18n_locale', locales: ['zh-HK', 'zh-CN'] });
 
-  // 语言名一律用该语言自己的写法：简体写「简体」、繁体写「繁體」，两种界面下都认得出
   var LANG_LABEL = { 'zh-HK': '繁體', 'zh-CN': '简体' };
 
-  /** 刷新按钮上的语言名与提示：悬停/读屏都说清「点一下会切到哪种」 */
   function updateLangButton() {
     var cur = window.I18N.getLocale();
     var next = window.I18N.nextLocale();
@@ -90,16 +82,13 @@
   }
 
   $('langBtn').addEventListener('click', function () {
-    // setLocale 内部派发 locale-change，整屏重绘统一走下面那个监听，这里不重复渲染
+    // setLocale 内部派发 locale-change，整屏重绘统一走下面那个监听
     window.I18N.setLocale(window.I18N.nextLocale());
   });
 
   function applyStaticI18n() {
     Array.prototype.forEach.call(document.querySelectorAll('[data-i18n]'), function (el) {
       el.textContent = t(el.getAttribute('data-i18n'));
-    });
-    Array.prototype.forEach.call(document.querySelectorAll('[data-i18n-ph]'), function (el) {
-      el.placeholder = t(el.getAttribute('data-i18n-ph'));
     });
     Array.prototype.forEach.call(document.querySelectorAll('[data-i18n-aria]'), function (el) {
       el.setAttribute('aria-label', t(el.getAttribute('data-i18n-aria')));
@@ -110,17 +99,15 @@
 
   var lastPayload = null;
 
-  // 切换语言后重绘所有动态文本（卡片状态 / 牌面 / 席位 / 动态标签全部由 t() 生成，
-  // 光换 data-i18n 的静态文案不够）
+  // 切换语言后重绘所有动态文本（牌面 / 席位 / 状态行全部由 t() 生成）
   document.documentElement.addEventListener('locale-change', function () {
-    applyStaticI18n();                                  // 顶栏、统计标题、开奖标题
-    refreshSeatTags();                                  // 贵宾 N
-    renderSessions();                                   // 场次下拉里的「第 N 轮」
-    if (lastPayload) applyState(lastPayload, true);     // 盘面 / 人数 / 开奖数字整屏重绘
-    else setEmpty(stageEmptyOn(), null);                 // 还没收到首帧：只换空态那句提示
+    applyStaticI18n();
+    refreshSeatTags();
+    renderSessions();
+    if (lastPayload) applyState(lastPayload, true);
+    else setEmpty(stageEmptyOn(), null);
     // 空席不在 cards 里，applyState 的强制重绘扫不到它们，牌面那两行得自己补一遍
     slots.forEach(function (s) { if (s.pid == null) paintEmpty(s.card); });
-    renderTicker();                                     // 最近动态的标签
   });
 
   /* ---------- 小工具 ---------- */
@@ -131,13 +118,12 @@
   }
   function save(k, v) { try { localStorage.setItem(k, v); } catch (e) { /* 隐私模式忽略 */ } }
   function load(k) { try { return localStorage.getItem(k) || ''; } catch (e) { return ''; } }
-  function drop(k) { try { localStorage.removeItem(k); } catch (e) { /* 忽略 */ } }
+  function clampNum(v, lo, hi) { return v < lo ? lo : (v > hi ? hi : v); }
 
   /* ---------- 默认席位（没有场次时摆什么） ----------
    * 没有进行中的场次时，桌面不该收起来：空盘本身就是「待开场」的样子，也是现场核对
-   * 号位的参照。这里按默认号段铺一副空桌面，而不是 ensureSeats([]) 把整块桌子抽走。
-   * 号段由 /shared/seat-config.js 下发（服务端 lib/seats.js 是唯一真源，现场号位并不连续，
-   * 所以不能自己拼 1…N）；脚本没加载成功时依次退回 defaultCount 与 6，别让界面空着。 */
+   * 号位的参照。号段由 /shared/seat-config.js 下发（服务端 lib/seats.js 是唯一真源，
+   * 现场号位并不连续，所以不能自己拼 1…N）。 */
   var DEFAULT_SEAT_NOS = (function () {
     var cfg = window.SEAT_CONFIG || {};
     if (cfg.nos && cfg.nos.length) return cfg.nos.slice();
@@ -147,13 +133,12 @@
     return out;
   })();
 
-  /* ---------- 弧心空态提示 ----------
+  /* ---------- 弧下提示 ----------
    * 「等待玩家扫码…」和「当前没有进行中的场次」既是状态也是文案：这里记住用的是哪个 key，
    * 切语言时按当前语言重写，而不是照搬上一次渲染出来的那句话。
    * 切换只换字、不动显隐——否则会把「有场次但还没人」错画成「没有场次」。 */
   var emptyKey = 'bs_waiting';
 
-  /** 弧心当前是否挂着实心提示 */
   function stageEmptyOn() { return $('empty').classList.contains('on'); }
 
   function setEmpty(on, key) {
@@ -165,11 +150,6 @@
 
   setInterval(function () { $('clock').textContent = hhmmss(Date.now()); }, 1000);
   $('clock').textContent = hhmmss(Date.now());
-
-  /* ---------- 准入：公开访问，无登录门 ----------
-   * 大屏默认公开（服务端 BIGSCREEN_PUBLIC 控制），打开即连，不弹账号/口令。
-   * 从员工端跳转过来会带 ?token=：有就用（能回看已关闭场次），没有也照样能看。 */
-  function setToken(tk) { token = tk || ''; if (token) save(TOKEN_KEY, token); else drop(TOKEN_KEY); }
 
   /* ---------- 场次 ---------- */
   /** 公开场次列表（/api/sessions 不带 token）只含进行中的场次且不带 status，按 open 处理 */
@@ -204,9 +184,8 @@
     if (next && next !== sid) switchTo(next);
   });
 
-  /** 拉场次列表：公开大屏也走这里（无 token 只返回进行中的场次） */
   function refreshSessions() {
-    return fetch('/api/sessions' + (token ? '?token=' + encodeURIComponent(token) : ''), { cache: 'no-store' })
+    return fetch('/api/sessions', { cache: 'no-store' })
       .then(function (r) { return r.json(); })
       .then(function (d) {
         if (d && d.ok && d.sessions) { sessions = d.sessions; renderSessions(); return sessions; }
@@ -220,7 +199,6 @@
     if (!next) { showNoSession(); return; }
     sid = next;
     save(SID_KEY, sid);
-    $('empty').classList.remove('on');
     resetBoard();
     renderSessions();
     startStream();
@@ -238,116 +216,60 @@
 
   function resetBoard() {
     cards.clear();
-    maskCache.clear();
     slots.forEach(function (s) { s.pid = null; paintEmpty(s.card); });
-    events = [];
     lastVersion = -1;
     curRound = null;
-    hasBaseline = false;
     lastPayload = null;
-    $('drawBox').classList.add('idle');
-    $('drawNum').textContent = t('bs_drawing');
-    renderTicker();
-    renderStats([]);
+    drawBox.classList.add('idle');
+    drawNum.textContent = t('bs_drawing');
   }
 
-  /* ---------- 渲染：顶栏 / 概览 / 开奖 ---------- */
-  function renderHead(d) {
+  /* ---------- 渲染：页脚状态 + 本场结果 ---------- */
+  function renderBar(d) {
     var s = d.session || {};
     $('sessName').textContent = s.name || '—';
+
     var meta = $('sessMeta');
     meta.innerHTML = '';
-    var pill = document.createElement('span');
-    pill.className = 'state-pill' + (d.locked ? ' locked' : '');
-    var dot = document.createElement('span');
+    meta.className = 'bar-meta' + (d.locked ? ' locked' : '');
+    var dot = document.createElement('i');
     dot.className = 'dot';
-    pill.appendChild(dot);
-    pill.appendChild(document.createTextNode(t(d.locked ? 'bs_locked' : 'bs_live')));
-    meta.appendChild(pill);
-    var sep = document.createElement('span');
-    sep.className = 'sep';
-    sep.textContent = '·';
-    meta.appendChild(sep);
-    var rnd = document.createElement('span');
-    rnd.textContent = t('bs_round', { n: d.round });
-    meta.appendChild(rnd);
+    var txt = document.createElement('span');
+    txt.textContent = t(d.locked ? 'bs_locked' : 'bs_live') + ' · ' + t('bs_round', { n: d.round });
+    meta.appendChild(dot);
+    meta.appendChild(txt);
 
-    var box = $('drawBox');
-    var num = $('drawNum');
     if (d.locked && d.number != null) {
-      box.classList.remove('idle');
-      num.textContent = d.number;
-      num.removeAttribute('data-i18n');
+      drawBox.classList.remove('idle');
+      drawNum.textContent = d.number;
+      drawNum.removeAttribute('data-i18n');   // 数字不该被切语言刷掉
     } else {
-      box.classList.add('idle');
-      num.textContent = t('bs_drawing');
+      drawBox.classList.add('idle');
+      drawNum.textContent = t('bs_drawing');
     }
   }
 
-  /** 统计以服务端 counts 为准（与员工端同一份快照、同一口径：只算在场玩家）；
-   *  counts 缺失时退回当前列表。草稿数由 draft 补丁即时更新，所以从 list 现算。 */
-  function renderStats(list, counts) {
-    var c = counts || {};
-    var total = c.total != null ? c.total : list.length;
-    var picked = c.submitted != null ? c.submitted : 0;
-    var draft = 0;
-    if (c.submitted == null) {
-      list.forEach(function (p) { if (p.submitted) picked += 1; });
-    }
-    list.forEach(function (p) {
-      if (!p.submitted && p.status === 'draft') draft += 1;
-    });
-    $('nTotal').textContent = total;
-    $('nPicked').textContent = picked;
-    if ($('nDraft')) $('nDraft').textContent = draft;
-    $('nUnpicked').textContent = Math.max(0, total - picked - draft);
-    setEmpty(total === 0, total === 0 ? 'bs_waiting' : null);
-  }
-
-  /* 桌面尺寸变了（投屏缩放 / 换分辨率）就重算席位——位置是算出来的，不能交给 CSS */
-  if (window.ResizeObserver) {
-    new ResizeObserver(function () { layoutSeats(); }).observe(seatsEl);
-  } else {
-    window.addEventListener('resize', layoutSeats);
-  }
-
-  /* ---------- 渲染：玩家卡片（按 pid 增量 diff） ---------- */
-  function stateOf(p) {
-    if (p.submitted) return 'picked';
-    return p.status === 'draft' ? 'draft' : 'unpicked';
-  }
-
-  function sigOf(p) {
-    return [p.status || '', p.oe || '', p.num == null ? '' : p.num].join('|');
-  }
-
-  /* ---------- 席位：沿桌面弧线铺开 ----------
-   * 对着实桌的做法：投注盘贴着桌沿摆一圈，盘面朝外、牌位朝桌心，开奖结果钉在弧心。
-   * 席位是固定槽位（1…seatCount）：有人就把人画到盘面上，没人就留一张空盘。
-   *
-   * 几何上的三处取舍：
-   *   1. 盘面按所在位置的**椭圆外法线**转角：盘的下沿与桌面弧线平行，一圈盘才像
-   *      搁在同一张弧形桌沿上，而不是各转各的。端部封顶 66°，不让最外侧的盘横躺。
-   *   2. 盘宽和盘位由同一条弧长算出：相邻盘之间的弧长必须大于盘宽，所以盘与盘
-   *      不可能叠；席位多时盘自动收小，席位少时盘封顶、按等距铺开。
-   *   3. 桌沿、绒面、金线全部由这条席位环的平行曲线推出（pushTableVars），
-   *      盘外沿到桌沿的留白处处一样宽——「贴合」是算出来的，不是靠肉眼对的。
+  /* ---------- 布局：环形（桌面） / 网格（窄屏） ----------
+   * 对着示意图的做法：六张盘沿一条大弧围住桌心，弧心挂本场结果。
+   *   1. 席位环是半个椭圆（圆心偏到屏幕上方，只露下半圈），盘面按该点的**外法线**转角：
+   *      盘的下沿朝外、牌位朝桌心，一圈盘才像搁在同一张桌沿上。
+   *      转角只取法线的一半多（rotK），转满了盘面就横躺，投屏远看一个字都认不出。
+   *   2. 盘宽由弧长反推：相邻盘的弧长必须大于盘宽，席位再多也不会叠。
+   *   3. 桌沿、绒面、内圈金线都由 --tbl-* 画出，和席位环同一套几何。
    */
   var GEO = {
-    span: 74,       // 席位弧的半角（度）：端部的盘侧倾 50–60°，弧够长又不横躺
-    rotMax: 66,     // 盘面转角封顶：再转下去字就横躺了
-    gap: .085,      // 相邻盘之间的缝（相对盘宽）
-    maxW: .135,     // 盘宽上限（stage 宽的比例）：席位少时别把盘撑得没有缝
-    maxH: .32,      // 盘宽上限（stage 高的比例）
-    rail: .225      // 盘外沿到桌沿的留白（占桌沿椭圆纵向半径的比例；直边贴弧，四角还要让出拱高）
+    span: 68,        // 席位弧的半角（度）
+    rotK: .60,       // 盘面转角 = 外法线 × K
+    rotMax: 34,      // 转角封顶
+    gap: .30,        // 相邻盘之间的缝（相对盘宽）：盘是斜着的，包围盒比盘宽大不少
+    cardW: .145,     // 盘宽上限（视口宽的比例）
+    cardH: .27,      // 盘宽上限（视口高的比例）
+    cxK: .5, cyK: -.06, rxK: .425, ryK: .76,  // 席位环椭圆
+    tcyK: .47, trxK: .53, tryK: .475           // 桌沿椭圆
   };
 
-  function clampNum(v, lo, hi) { return v < lo ? lo : (v > hi ? hi : v); }
-
-  /** 半椭圆（正下方 0 → 正上方 π）的弧长累计表：把「等弧长」反查回角度。
-   *  inset > 0 时统计的是「内缩 inset 后的平行曲线」的弧长——盘面按法线转角后，
-   *  内沿走的是比中线更短的弧，只有按内沿等距排，相邻两盘的**内角**才不会顶在一起
-   *  （外沿那一侧会自然张开一点，正是一圈盘搁在弧形桌沿上的样子）。 */
+  /** 椭圆弧的累计弧长表（正下方 0 → 正上方 π）：把「等弧长」反查回角度。
+   *  按等弧长排，扁椭圆上两端的盘间距才不会挤在一起。 */
   function arcTable(rx, ry, inset) {
     var STEP = 360, cum = new Float64Array(STEP + 1), i;
     var px = 0, py = 0;
@@ -365,86 +287,86 @@
 
   /** 弧长（带符号，正=右半圈）反查极角 */
   function angAtArc(ring, s) {
-    var sign = s < 0 ? -1 : 1, t = Math.abs(s);
+    var sign = s < 0 ? -1 : 1, tt = Math.abs(s);
     var cum = ring.cum, STEP = ring.step;
-    if (t >= cum[STEP]) return sign * Math.PI;
+    if (tt >= cum[STEP]) return sign * Math.PI;
     var lo = 1, hi = STEP;
     while (lo < hi) {
       var mid = (lo + hi) >> 1;
-      if (cum[mid] < t) lo = mid + 1; else hi = mid;
+      if (cum[mid] < tt) lo = mid + 1; else hi = mid;
     }
     var seg = cum[lo] - cum[lo - 1];
-    var frac = seg > 1e-6 ? (t - cum[lo - 1]) / seg : 0;
+    var frac = seg > 1e-6 ? (tt - cum[lo - 1]) / seg : 0;
     return sign * ((lo - 1 + frac) / STEP) * Math.PI;
   }
 
-  /** 盘面转角：椭圆在这一点上的外法线方向。
-   *  盘面的「下」正对外法线，下沿就与桌面弧线平行——盘面是搁在桌沿上，不是插在桌上。
-   *  按法线算而不是按极角算：席位环是扁椭圆，极角和法线差得不小，照极角转
-   *  两端的盘会歪着咬进桌沿。端部封顶 66°：再转盘面就横躺，投屏远看一个字都认不出。 */
+  /** 盘面转角：椭圆在这一点上的外法线方向（下沿朝外，牌位朝桌心） */
   function normalDeg(ang, rx, ry) {
     var deg = -Math.atan2(Math.sin(ang) / rx, Math.cos(ang) / ry) * 180 / Math.PI;
-    return clampNum(deg, -GEO.rotMax, GEO.rotMax);
+    return clampNum(deg * GEO.rotK, -GEO.rotMax, GEO.rotMax);
   }
 
-  /** 桌前家具（绒面 / 桌沿 / 金线）跟着席位环走：半径由席位环向外平移得出，
-   *  盘外沿离桌沿的留白才是恒定的一道缝，整圈看起来才是一张桌子。 */
-  function pushTableVars(cy, rx, ry, sw, rail) {
-    var stageEl = seatsEl.parentNode;
-    if (!stageEl || !stageEl.style) return;
-    var pad = sw / 2 + rail;
-    stageEl.style.setProperty('--tbl-cy', cy.toFixed(0) + 'px');
-    stageEl.style.setProperty('--tbl-w', Math.max(160, (rx + pad) * 2).toFixed(0) + 'px');
-    stageEl.style.setProperty('--tbl-h', Math.max(160, (ry + pad) * 2).toFixed(0) + 'px');
-    stageEl.style.setProperty('--ring-cy', cy.toFixed(0) + 'px');
-    stageEl.style.setProperty('--ring-in-w', Math.max(80, (rx - sw * .56) * 2).toFixed(0) + 'px');
-    stageEl.style.setProperty('--ring-in-h', Math.max(80, (ry - sw * .56) * 2).toFixed(0) + 'px');
+  /** 桌面（桌沿 / 内圈金线）跟着视口走：宽度、圆心、半径都写进 --tbl-* */
+  function pushTableVars(W, H) {
+    stageEl.style.setProperty('--tbl-cy', (H * GEO.tcyK).toFixed(0) + 'px');
+    stageEl.style.setProperty('--tbl-w', (W * GEO.trxK * 2).toFixed(0) + 'px');
+    stageEl.style.setProperty('--tbl-h', (H * GEO.tryK * 2).toFixed(0) + 'px');
   }
 
-  function layoutSeats() {
+  /** 能否铺环形：桌面 / 投屏直接铺；手机横屏虽然矮，但比两列网格更像那张桌子，也给环形；
+   *  只有竖屏和窄窗走网格（盘小到看不清时，环形就只剩一堆斜着的方块）。 */
+  function isRing() {
+    var w = window.innerWidth, h = window.innerHeight;
+    if (w < 600) return false;
+    if (w >= 820 && h >= 460) return true;
+    return h >= 300 && w / h >= 1.6;
+  }
+
+  function layout() {
+    var ring = isRing();
+    boardEl.classList.toggle('is-grid', !ring);
+    if (ring) layoutRing(); else layoutGrid();
+  }
+
+  function layoutRing() {
     var n = slots.length;
+    var W = stageEl.clientWidth || 1280;
+    var H = stageEl.clientHeight || 620;
+    pushTableVars(W, H);
     if (!n) return;
-    var W = seatsEl.clientWidth || 1280;
-    var H = seatsEl.clientHeight || 620;
-    var cx = W / 2;
-    var swMax = Math.min(W * GEO.maxW, H * GEO.maxH);
-    // 桌心留够高度：端部盘面斜着摆，包围盒的上沿不能顶出 stage（否则被裁掉一条）
-    var cy = Math.max(H * .16, swMax * .70 + 8);
 
-    // 盘宽 ↔ 席位环互相牵制：盘越宽，环越靠内、可用弧长越短。迭代几次就收敛。
-    // 盘宽只由弧长反推，不做「能撑多大就撑多大」——席位一多，盘必须自己缩小。
-    var sw = swMax, rx = 0, ry = 0, ring = null, rail = 0;
-    for (var pass = 0; pass < 8; pass++) {
-      var rimRy = Math.max(H * .3, H * .988 - cy);       // 桌沿椭圆的纵向半径
-      rail = rimRy * GEO.rail;
-      rx = Math.max(W * .18, W / 2 - sw * .69 - 8);       // 端部盘面斜摆，横向占 .69 个盘宽
-      ry = Math.max(H * .20, rimRy - sw / 2 - rail);      // 盘外沿压在桌沿内侧
-      ring = arcTable(rx, ry, sw / 2);                    // 按盘面内沿算可用弧长
-      if (n === 1) break;
-      var fit = ring.perim * GEO.span / 180 / (n - 1) / (1 + GEO.gap);
-      var next = Math.max(26, Math.min(swMax, fit));
-      var done = Math.abs(next - sw) < .5;
-      sw = next;
-      if (done) break;
-    }
-    ring = arcTable(rx, ry, sw / 2);
-
+    var cx = W * GEO.cxK, cy = H * GEO.cyK;
+    var rx = W * GEO.rxK, ry = H * GEO.ryK;
+    var ring = arcTable(rx, ry, 0);
     var avail = ring.perim * GEO.span / 180;
-    // 盘封顶时把席位按等距铺满整段弧（缝看着才均匀）；没封顶就紧排，只留一道缝
+
+    // 盘宽：不超过视口比例上限，也不能超过相邻两席的弧长
+    var swFit = n > 1 ? avail / (n - 1) / (1 + GEO.gap) : Math.min(W, H) * .46;
+    var sw = Math.max(40, Math.min(W * GEO.cardW, H * GEO.cardH, swFit));
     var pitch = n > 1 ? Math.max(sw * (1 + GEO.gap), avail / (n - 1)) : 0;
 
     seatsEl.style.setProperty('--sw', sw.toFixed(1) + 'px');
-    seatsEl.style.setProperty('--sh', sw.toFixed(1) + 'px');
-    pushTableVars(cy, rx, ry, sw, rail);
 
     for (var i = 0; i < n; i++) {
       var s = slots[i];
       var ang = n === 1 ? 0 : angAtArc(ring, (i - (n - 1) / 2) * pitch);
-      s.ang = ang;
       s.el.style.left = (cx + rx * Math.sin(ang)).toFixed(1) + 'px';
       s.el.style.top = (cy + ry * Math.cos(ang)).toFixed(1) + 'px';
       s.el.style.setProperty('--rot', normalDeg(ang, rx, ry).toFixed(2) + 'deg');
     }
+  }
+
+  function layoutGrid() {
+    slots.forEach(function (s) {
+      s.el.style.left = '';
+      s.el.style.top = '';
+      s.el.style.removeProperty('--rot');
+    });
+    // 网格里盘宽由列宽决定：等浏览器排完再量一次，字号（按 --sw 算）才跟得上
+    requestAnimationFrame(function () {
+      var w = slots[0] && slots[0].el.clientWidth;
+      if (w) seatsEl.style.setProperty('--sw', w.toFixed(1) + 'px');
+    });
   }
 
   /** 铺开给定的席位号（如 1,2,3,5,6,8——现场桌位的编号本来就不连续）。
@@ -456,7 +378,7 @@
     cards.clear();
     slots.forEach(function (s) { s.el.remove(); });
     slots = nums.slice(0, 64).map(function (no) { return makeSeat(no); });
-    layoutSeats();
+    layout();
   }
 
   /** 席位号从负载里取：优先用服务端 seats 的原编号（可能不连续），没有就 1…seatCount */
@@ -476,12 +398,11 @@
     slots.forEach(function (s) { s.tag.textContent = t('bs_seat', { n: s.no }); });
   }
 
-  /* ---------- 盘面：一块盘 + 谁坐在上面 ----------
+  /* ---------- 盘面：一块盘 ----------
    * 盘体直接用 assets/pad.webp：外圈金框、两块米色牌面（单/双）、下半的深色键区都在图上。
-   * 我们只在图上"贴"三个可变的层：
-   *   1. 名牌（压在盘面顶部的拱形饰件上）——谁坐这儿、确认了没；
-   *   2. 牌面压暗层——盖住米色牌面，未选中时整块压暗；
-   *   3. 键区——1–8 八格（4 列 × 2 行），按参考盘那 8 个固定键位摆，键面写「N羊」。
+   * 我们只在图上"贴"两层可变的层：
+   *   1. 单双牌面（.pc-plate）——选中 / 命中；
+   *   2. 键区 1–8 八格（.pc-key），按参考盘那 8 个固定键位摆，键面写「N羊」。
    * 位置全部用百分比贴在图上，所以盘面尺寸怎么变都对得上。
    */
   function makeBoard() {
@@ -491,26 +412,6 @@
     var pad = document.createElement('div');
     pad.className = 'pc-pad';
 
-    var top = document.createElement('div');
-    top.className = 'pc-top';
-    var l1 = document.createElement('div');
-    l1.className = 'pc-top-l1';
-    var dot = document.createElement('span');
-    dot.className = 'pc-dot';
-    var idEl = document.createElement('b');
-    idEl.className = 'pc-id';
-    var vet = document.createElement('span');
-    vet.className = 'pc-vet';
-    vet.textContent = t('bs_vet');
-    l1.appendChild(dot);
-    l1.appendChild(idEl);
-    l1.appendChild(vet);
-    var st = document.createElement('div');
-    st.className = 'pc-st';
-    top.appendChild(l1);
-    top.appendChild(st);
-
-    // 单双：与玩家端 .pair .opt 一一对应，两块牌面各占一半，只把选中的那块点亮
     var oeWrap = document.createElement('div');
     oeWrap.className = 'pc-oe';
     var oeRefs = [];
@@ -520,10 +421,8 @@
       plate.setAttribute('data-oe', v);
       var lab = document.createElement('span');
       lab.className = 'pl-lab';
-      lab.textContent = t(v === '单' ? 'oeOddName' : 'oeEvenName');
       var nums = document.createElement('span');
       nums.className = 'pl-num';
-      nums.textContent = t(v === '单' ? 'oeOddNums' : 'oeEvenNums');
       var veil = document.createElement('span');
       veil.className = 'pl-veil';
       plate.appendChild(lab);
@@ -533,7 +432,6 @@
       oeRefs.push({ root: plate, lab: lab, nums: nums });
     });
 
-    // 数字键区：与参考盘一一对应，4 列 × 2 行、只有 1–8，键面写「N羊」
     var key = document.createElement('div');
     key.className = 'pc-key';
     var numWrap = document.createElement('div');
@@ -547,10 +445,7 @@
       cn.textContent = String(i);
       var cu = document.createElement('i');
       cu.className = 'ku';
-      cu.textContent = t('sheepUnit');
-      // 单位写在数字元素里面（行内），两者自然同基线；外层只负责把数字那一行居中。
-      // 单位后缀一律挂着（英文下为空、由 CSS 隐藏），切语言时才不用重建 DOM
-      cn.appendChild(cu);
+      cn.appendChild(cu);   // 单位后缀行内挂在数字上，两者自然同基线
       c.appendChild(cn);
       numWrap.appendChild(c);
       cellRefs.push(c);
@@ -558,26 +453,19 @@
     key.appendChild(numWrap);
 
     el.appendChild(pad);
-    el.appendChild(top);
     el.appendChild(oeWrap);
     el.appendChild(key);
 
-    return {
-      el: el,
-      refs: { pad: pad, top: top, id: idEl, vet: vet, st: st, oe: oeRefs, cells: cellRefs },
-      sig: '', locked: false, submitted: false
-    };
+    return { el: el, refs: { oe: oeRefs, cells: cellRefs }, sig: '', locked: false };
   }
 
-  /** 空席 = 一张没人动过的盘：整块压暗，不留姓名/状态/提示
+  /** 空席 = 一张没人动过的盘：整块压暗，不留提示文字
    *  （牌面那两行「单数羊/双数羊」和键位上的单位仍要跟着语言走——空席也在盘面上摆着） */
   function paintEmpty(card) {
     card.el.setAttribute('data-state', 'empty');
-    card.refs.top.style.display = 'none';
-    card.refs.id.textContent = '';
-    card.refs.id.removeAttribute('title');
-    card.refs.vet.style.display = 'none';
-    card.refs.st.textContent = '';
+    // 空席没有会员号，牌位只留贵宾号
+    card.refs.mask.textContent = '';
+    card.refs.mask.classList.remove('on');
     card.refs.oe.forEach(function (o) {
       o.root.classList.remove('sel', 'hit', 'mk');
       var odd = o.root.getAttribute('data-oe') === '单';
@@ -590,10 +478,8 @@
       var ku = el.querySelector('.ku');
       if (ku) ku.textContent = unit;
     });
-    card.el.setAttribute('data-hit', '0');
     card.sig = '';
     card.locked = false;
-    card.submitted = false;
   }
 
   function makeSeat(no) {
@@ -601,21 +487,33 @@
     el.className = 'seat';
     el.setAttribute('data-seat', no);
 
+    /* 盘面上沿的两行：贵宾号在上，脱敏会员号在下。
+       整组挂在盘面里一起转，但只反着转掉一半角度 —— 盘可以斜，字不能躺。 */
+    var head = document.createElement('div');
+    head.className = 'seat-head';
+
     var tag = document.createElement('div');
     tag.className = 'seat-tag';
     tag.textContent = t('bs_seat', { n: no });
 
+    var mask = document.createElement('div');
+    mask.className = 'seat-mask';
+    mask.setAttribute('aria-hidden', 'true');   // 脱敏号是给人扫一眼的，读屏不重复念
+
+    head.appendChild(tag);
+    head.appendChild(mask);
+
     var card = makeBoard();
+    card.refs.mask = mask;
     paintEmpty(card);
-    // 牌位挂在盘面里，跟着盘面同一个 transform 转：位置和角度都不另算
-    card.el.appendChild(tag);
+    card.el.appendChild(head);
     el.appendChild(card.el);
     seatsEl.appendChild(el);
 
-    return { el: el, tag: tag, card: card, pid: null, ang: 0, no: no };
+    return { el: el, tag: tag, card: card, pid: null, no: no };
   }
 
-  /** 把一份玩家数据画到卡片上（d = 当前状态负载，含 locked / number 用于命中标记）
+  /** 把一份玩家数据画到盘面上（d = 当前状态负载，含 locked / number 用于命中标记）
    *  选择结果全部用图示表达：单双两枚 + 1–8 八格，筹码压在选中的那格/那块牌面上。
    *  三个状态类各管一件事，别混：
    *    .mk  —— 这是他押的（筹码就压在这儿；开奖前后都在，用来读「押了哪个」）
@@ -623,13 +521,11 @@
    *    .hit —— 开奖后命中，唯一带「正确」对勾的标记 */
   function paintCard(card, p, d) {
     card.el.setAttribute('data-state', stateOf(p));
-    // 盘面是复用的：上一个玩家走了留下的空盘要先恢复出名牌
-    card.refs.top.style.display = '';
-    rememberMask(p);                                  // 动态栏要用，先记下这个名字
-    card.refs.id.textContent = p.maskedId || '****';  // 只展示脱敏标签，明文会员号与内部 ref 都不上屏
-    card.refs.id.title = p.maskedId || '****';
-    card.refs.vet.textContent = t('bs_vet');         // 「老玩家」跟着语言走，别沿用上一次的译文
-    card.refs.vet.style.display = p.isVeteran ? '' : 'none';
+
+    // 脱敏会员号：夹在贵宾牌和盘面之间，只做「这一桌坐的是谁」的核对，不参与押注表达
+    var mask = p.maskedId || '';
+    card.refs.mask.textContent = mask;
+    card.refs.mask.classList.toggle('on', !!mask);
 
     // oe/num 是「当前显示值」：已确认取提交值，未确认取草稿值（服务端算好，前端不猜）
     var oe = (p.oe === '单' || p.oe === '双') ? p.oe : null;
@@ -654,12 +550,11 @@
     });
 
     // 数字八格：同一套规则（.mk 压筹码 / .sel 高亮 / .hit 打勾）
-    // 单位后缀（羊）随语言切换，切语言时整屏重绘会走到这里
     var unit = t('sheepUnit');
     card.refs.cells.forEach(function (el) {
-      var n = Number(el.getAttribute('data-n'));
-      var mine = num !== null && n === num;
-      var hit = mine && judged && d.number === n;
+      var nn = Number(el.getAttribute('data-n'));
+      var mine = num !== null && nn === num;
+      var hit = mine && judged && d.number === nn;
       el.classList.toggle('mk', mine);
       el.classList.toggle('sel', mine && (!locked || hit));
       el.classList.toggle('hit', hit);
@@ -667,19 +562,8 @@
       if (ku) ku.textContent = unit;
     });
 
-    // 名牌第二行只留一句状态；命中的写成「命中」并走绿字（大屏远看最先读到的就是这句）
-    var win = judged && (oeHit || numHit);
-    card.el.setAttribute('data-hit', win ? '1' : '0');
-    card.refs.st.textContent = t(win ? 'bs_hit'
-      : p.submitted ? 'bs_statePicked'
-      : p.status === 'draft' ? 'bs_stateDraft'
-      : 'bs_stateUnpicked');
-
     card.sig = sigOf(p);
-    card.locked = !!(d && d.locked);
-    card.submitted = p.submitted;
-    card.oddEven = p.oddEven;
-    card.number = p.number;
+    card.locked = locked;
   }
 
   function flash(el, cls) {
@@ -689,7 +573,16 @@
     setTimeout(function () { el.classList.remove(cls); }, 950);
   }
 
-  /** 玩家落到哪个席位：认席号，不认下标（席号可能不连续）；对不上（理论上不会）就补第一个空位 */
+  function stateOf(p) {
+    if (p.submitted) return 'picked';
+    return p.status === 'draft' ? 'draft' : 'unpicked';
+  }
+
+  function sigOf(p) {
+    return [p.status || '', p.oe || '', p.num == null ? '' : p.num].join('|');
+  }
+
+  /** 玩家落到哪个席位：认席号，不认下标（席号可能不连续）；对不上就补第一个空位 */
   function seatIndex(p, want) {
     var no = Number(p.seatNo);
     if (Number.isInteger(no)) {
@@ -709,7 +602,6 @@
 
     list.forEach(function (p) {
       seen[p.id] = 1;
-      rememberMask(p);
       var idx = seatIndex(p, want);
       if (idx >= 0) want[idx] = p;
     });
@@ -720,12 +612,11 @@
       var prev = slot.pid;
 
       if (!p) {
-        // 这个人走了：席位退回默认棋盘（不留空、不留占位字样）
+        // 这个人走了：席位退回空盘（不留空、不留占位字样）
         if (prev) {
           cards.delete(prev);
           slot.pid = null;
           paintEmpty(card);
-          if (hasBaseline) pushEvent('leave', prev);
         }
         return;
       }
@@ -737,20 +628,14 @@
         slot.pid = p.id;
         paintCard(card, p, d);
         cards.set(p.id, card);
-        if (hasBaseline) { pushEvent('join', p.id); flash(slot.el, 'enter'); }
+        flash(slot.el, 'enter');
         return;
       }
 
-      var next = sigOf(p);
       // 开奖/撤销开奖不改变选择签名，但要让命中标记重新画一遍，所以单列一个判断
       var lockedChanged = (d && d.locked ? 1 : 0) !== (card.locked ? 1 : 0);
-      if (card.sig === next && !lockedChanged) return;
-      var old = { submitted: card.submitted, oddEven: card.oddEven, number: card.number };
+      if (card.sig === sigOf(p) && !lockedChanged) return;
       paintCard(card, p, d);
-      if (hasBaseline) {
-        if (p.submitted && !old.submitted) pushEvent('pick', p.id);
-        else if (p.submitted && old.submitted && (p.oddEven !== old.oddEven || p.number !== old.number)) pushEvent('change', p.id);
-      }
       flash(slot.el, 'change');
     });
 
@@ -758,39 +643,6 @@
     cards.forEach(function (card, pid) { if (!seen[pid]) cards.delete(pid); });
 
     setEmpty(list.length === 0, list.length === 0 ? 'bs_waiting' : null);
-  }
-
-  /* ---------- 最近动态 ---------- */
-  function pushEvent(kind, arg) {
-    events.unshift({ kind: kind, arg: arg, at: Date.now() });
-    if (events.length > 8) events.pop();
-    renderTicker();
-  }
-
-  function renderTicker() {
-    var box = $('tkList');
-    box.innerHTML = '';
-    events.forEach(function (e) {
-      var row = document.createElement('span');
-      row.className = 'tk ' + e.kind;
-      var tag = document.createElement('span');
-      tag.className = 'tg';
-      tag.textContent = t(e.kind === 'join' ? 'bs_evJoin'
-        : e.kind === 'pick' ? 'bs_evPick'
-        : e.kind === 'change' ? 'bs_evChange'
-        : e.kind === 'leave' ? 'bs_evLeave'
-        : 'bs_evRound');
-      var name = document.createElement('b');
-      // 玩家相关的动态一律走脱敏 ID：arg 里存的是 pid（内部盲索引），显示前必须先换成 maskedId
-      name.textContent = e.kind === 'round' ? t('bs_round', { n: e.arg }) : maskOf(e.arg);
-      var time = document.createElement('span');
-      time.className = 't';
-      time.textContent = hhmmss(e.at);
-      row.appendChild(tag);
-      row.appendChild(name);
-      row.appendChild(time);
-      box.appendChild(row);
-    });
   }
 
   /* ---------- 草稿补丁 ----------
@@ -809,22 +661,15 @@
         p.status = 'draft';
         p.oe = it.draft.oe;
         p.num = it.draft.num;
-        p.draftOddEven = it.draft.oe;
-        p.draftNumber = it.draft.num;
-        p.draftSeq = it.draft.seq;
       } else {
         p.status = 'none';
         p.oe = null;
         p.num = null;
-        p.draftOddEven = null;
-        p.draftNumber = null;
-        p.draftSeq = null;
       }
       touched += 1;
     });
     if (!touched) return;
     syncCards(lastPayload.players, lastPayload);
-    renderStats(lastPayload.players, lastPayload.counts);
   }
 
   /* ---------- 状态应用 ---------- */
@@ -847,26 +692,23 @@
     }
 
     if (curRound != null && d.round !== curRound) {
-      // 新一轮：整块桌面清回默认棋盘，只留一条「第 N 轮开始」
+      // 新一轮：整块桌面清回空盘
       cards.clear();
       slots.forEach(function (s) { s.pid = null; paintEmpty(s.card); });
-      pushEvent('round', d.round);
     }
     curRound = d.round;
 
     // 席位以服务端为准（空席也要摆出来，整张桌子才是完整的）；号段可能不连续
     ensureSeats(seatNumbersOf(d));
 
-    renderHead(d);
-    renderStats(d.players || [], d.counts);
+    renderBar(d);
     syncCards(d.players || [], d);
     if (force) {
-      // 切语言后重绘（选择没变，diff 不会触发），让「已选择/老玩家/命中」等文案跟上
+      // 切语言后重绘（选择没变，diff 不会触发），让「单数羊 / 双数羊 / 羊」跟上
       var byId = Object.create(null);
       (d.players || []).forEach(function (p) { byId[p.id] = p; });
       cards.forEach(function (c, pid) { if (byId[pid]) paintCard(c, byId[pid], d); });
     }
-    hasBaseline = true;
     $('connTip').classList.remove('on');
   }
 
@@ -877,12 +719,12 @@
     if (es) { es.close(); es = null; }
   }
 
-  /** 大屏请求参数：token 只在不为空时带上（公开模式不需要） */
+  /* token 只在两个场合有用：从管理界面跳转过来（带 ?token=），或部署时关掉了
+     BIGSCREEN_PUBLIC（此时 view=bigscreen 要员工 token）。公开模式下它一路为空，
+     请求里就不带这个参数。 */
   function boardQuery(withSid) {
-    var qs = 'view=bigscreen';
-    if (withSid && sid) qs = 'sid=' + encodeURIComponent(sid) + '&' + qs;
-    if (token) qs += '&token=' + encodeURIComponent(token);
-    return qs;
+    var qs = (withSid && sid ? 'sid=' + encodeURIComponent(sid) + '&' : '') + 'view=bigscreen';
+    return token ? qs + '&token=' + encodeURIComponent(token) : qs;
   }
 
   function startStream() {
@@ -928,7 +770,7 @@
     es.onerror = function () {
       if (streamClosed) return;
       if (es && es.readyState === EventSource.CONNECTING) $('connTip').classList.add('on');
-      // 连续失败后主动核对一次准入：密码会话过期/场次被关都会在这里暴露出来
+      // 连续失败后主动核对一次：场次被关、公开访问被关都会在这里暴露出来
       if (++errCount >= 3) { errCount = 0; poll(); }
     };
   }
@@ -943,8 +785,8 @@
         var code = d && d.code;
         if (code === 'session_closed' || code === 'session_not_found') { onSessionClosed(); return; }
         if (code === 'bigscreen_unauthorized' || code === 'session_need_unlock' || code === 'session_locked') {
-          // 公开模式被关掉 / 场次口径不一致：不弹任何输入框，清掉令牌后重新找当前进行中的场次
-          setToken('');
+          // 公开模式被关掉 / 场次口径不一致：丢掉过期令牌，重新找当前进行中的场次，不弹任何输入框
+          if (code === 'bigscreen_unauthorized') { token = ''; try { localStorage.removeItem(TOKEN_KEY); } catch (e) { /* 忽略 */ } }
           refreshSessions().then(function () {
             var next = pickSession('');
             if (next && next !== sid) { switchTo(next); return; }
@@ -961,7 +803,6 @@
   function onSessionClosed() {
     closeStream();
     resetBoard();
-    // 场次关掉后回默认桌面：席位不收起（与打开页面时无场次的观感一致）
     ensureSeats(DEFAULT_SEAT_NOS);
     $('sessName').textContent = '—';
     $('sessMeta').textContent = '';
@@ -980,40 +821,26 @@
     var q = {};
     try {
       var sp = new URLSearchParams(location.search);
-      q.token = sp.get('token') || '';
       q.sid = sp.get('sid') || '';
-    } catch (e) { q.token = ''; q.sid = ''; }
+      q.token = sp.get('token') || '';
+    } catch (e) { q.sid = ''; q.token = ''; }
 
-    // 从工作人员端跳转过来会带 token：只存本地并立刻从地址栏抹掉（避免留在历史记录里）
+    // 从工作人员端跳过来会带 token：只存本地并立刻从地址栏抹掉（避免留在历史记录里）
     if (q.token) {
-      setToken(q.token);
-      try { history.replaceState(null, '', location.pathname + (q.sid ? '?sid=' + encodeURIComponent(q.sid) : '')); } catch (e) { /* 忽略 */ }
+      token = q.token;
+      save(TOKEN_KEY, token);
+      try {
+        history.replaceState(null, '', location.pathname + (q.sid ? '?sid=' + encodeURIComponent(q.sid) : ''));
+      } catch (e) { /* 忽略 */ }
+    } else {
+      token = load(TOKEN_KEY);
     }
+
     if (q.sid) { sid = q.sid; save(SID_KEY, sid); }
     else sid = load(SID_KEY);
 
-    token = token || load(TOKEN_KEY);
-
-    // 有 token 就顺带确认一下（能回看已关闭场次）；没有/失效也照样按公开模式往下走
-    var staffSid = '';
-    var check = token
-      ? fetch('/api/staff-check?token=' + encodeURIComponent(token))
-          .then(function (r) { return r.json(); })
-          .then(function (d) { return d && d.ok ? d : null; })
-          .catch(function () { return null; })
-      : Promise.resolve(null);
-
-    check.then(function (d) {
-      if (!d) {
-        setToken('');                  // 令牌失效：静默丢弃，不弹任何提示
-      } else {
-        sessions = d.sessions || [];
-        staffSid = d.sid || '';
-        renderSessions();
-      }
-      return refreshSessions();
-    }).then(function () {
-      var next = pickSession(sid || staffSid);
+    refreshSessions().then(function () {
+      var next = pickSession(sid);
       if (!next) { showNoSession(); scheduleIdleRetry(); return; }
       if (next !== sid) { switchTo(next); return; }
       startStream();
@@ -1032,10 +859,22 @@
     }, 5000);
   }
 
+  /* 尺寸变了（投屏缩放 / 换分辨率 / 转屏）就重排：环形与网格的切换也在这里 */
+  var rafId = 0;
+  function relayout() {
+    if (rafId) return;
+    rafId = requestAnimationFrame(function () { rafId = 0; layout(); });
+  }
+
+  if (window.ResizeObserver) new ResizeObserver(relayout).observe(stageEl);
+  else window.addEventListener('resize', relayout);
+  window.addEventListener('orientationchange', relayout);
+
   document.addEventListener('visibilitychange', function () {
     if (!document.hidden && sid) { startStream(); poll(); }
   });
 
   applyStaticI18n();
+  layout();
   bootstrap();
 })();
