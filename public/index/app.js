@@ -1304,7 +1304,48 @@
   }
 
   /* ---------- 相机扫码 ---------- */
-  var DEFAULT_FACING = 'user';  // 默认前置摄像头（扫自己手上的二维码）
+  // 默认后置（环境）摄像头：玩家扫的是工作人员出示的码，后置镜头对焦更快、画面更清晰
+  var DEFAULT_FACING = 'environment';
+
+  /* 手动选过的镜头记在本机（设备级，不按场次区分）：
+     oe_cam = { id, facing }。只在玩家点「切换摄像头」且切换成功时写入。
+     优先按 deviceId 精确恢复；deviceId 会随「换设备 / 清权限 / 换域名（http↔https）」
+     轮换，那时退回按朝向（front/back）恢复，最后才是默认链。 */
+  var CAM_PREF_KEY = 'oe_cam';
+
+  function loadCamPref() {
+    var raw = '';
+    try { raw = localStorage.getItem(CAM_PREF_KEY) || ''; } catch (e) { raw = ''; }
+    if (!raw) return null;
+    // 兼容纯 deviceId 的写法（手工调试或早期版本留下的值）
+    if (raw.charAt(0) !== '{') return { id: raw.slice(0, 256), facing: '' };
+    try {
+      var d = JSON.parse(raw);
+      if (!d) return null;
+      var id = typeof d.id === 'string' ? d.id.slice(0, 256) : '';
+      var facing = d.facing === 'back' || d.facing === 'front' ? d.facing : '';
+      if (!id && !facing) return null;
+      return { id: id, facing: facing };
+    } catch (e) { return null; }
+  }
+
+  function saveCamPref(id, facing) {
+    if (!id && !facing) return;
+    try {
+      localStorage.setItem(CAM_PREF_KEY, JSON.stringify({ id: id || '', facing: facing || '' }));
+    } catch (e) { /* 隐私模式忽略 */ }
+  }
+
+  function clearCamPref() {
+    try { localStorage.removeItem(CAM_PREF_KEY); } catch (e) { /* 忽略 */ }
+  }
+
+  /** 朝向 → facingMode 取值；认不出返回空串 */
+  function facingToMode(facing) {
+    if (facing === 'back') return 'environment';
+    if (facing === 'front') return 'user';
+    return '';
+  }
 
   /**
    * 扫描区边长占取景框的比例。**必须与页面上画的金框一致**：
@@ -1426,6 +1467,12 @@
         if (camList[i].id === camDeviceId) { camIndex = i; break; }
       }
       if (camIndex < 0 && camList.length === 1) camIndex = 0;
+      // 玩家手动选过镜头：把记忆里的 id 刷成当前实际在用的那个（应对 deviceId 轮换），
+      // 避免下次启动先白试一次已失效的 id
+      var pref = loadCamPref();
+      if (pref && id && id !== pref.id) {
+        saveCamPref(id, pref.facing || labelFacing(camIndex >= 0 ? camList[camIndex].label : ''));
+      }
       updateCamSwitchUI();
       // 单摄像头 / 无法枚举：给一次简洁提示，之后不再打扰
       if (camActive && !multipleCameras() && !camHinted) {
@@ -1510,7 +1557,7 @@
     camActive = true;
     camStarting = true;
     scanHandled = false;
-    // 仅记住「本次切换选中的镜头」用于切换流程；重新打开相机时按默认朝向启动
+    // 仅记住「本次用的镜头」用于切换流程；重开相机时的首选由 startCamera 里的记忆决定
     camDeviceId = opts.deviceId || '';
 
     // 不在这里清 scanErr：自动重启若不慎把上一次识别失败的原因抹掉，玩家就不知道刚才发生了什么
@@ -1570,17 +1617,67 @@
     });
   }
 
-  /** 启动相机（内部调用；界面无手动启动入口） */
+  /** 约束类失败：说明这台设备给不了这个镜头，值得换一个再试 */
+  function isConstraintError(err) {
+    var msg = (err && (err.name || err.message)) || String(err || '');
+    return /OverconstrainedError|ConstraintNotSatisfied|NotFoundError|DevicesNotFound/i.test(msg);
+  }
+
+  /**
+   * 启动相机（内部调用；界面无手动启动入口）。
+   * 顺序：上次手动选的镜头（若有）→ 后置（默认）→ 前置 → 枚举到的第一个摄像头。
+   * 只有「约束不满足 / 找不到设备」才继续降级；权限被拒、设备被占用这类错误
+   * 换镜头也救不回来，直接给结论，避免反复弹权限框。
+   */
   function startCamera() {
     if (camActive || camStarting) return;
-    // 每次启动都用默认朝向（前置）；用户手动切换只影响本次会话
-    startScanner({ facingMode: DEFAULT_FACING }).catch(function (err) {
-      // 个别设备不支持 facingMode：退回默认镜头再试一次
-      if (/OverconstrainedError|NotFoundError/i.test((err && (err.name || err.message)) || '')) {
-        return startScanner({}).catch(function (e2) { failCamera(e2); });
+
+    var steps = [];
+
+    // 记忆里的镜头优先；取不到说明 deviceId 已失效（换设备 / 清权限 / 换域名），
+    // 丢掉 id 但保留朝向，下一次尝试按朝向恢复
+    var pref = loadCamPref();
+    if (pref && pref.id) {
+      steps.push(function () {
+        return startScanner({ deviceId: pref.id }).catch(function (err) {
+          if (isConstraintError(err)) {
+            if (pref.facing) saveCamPref('', pref.facing);  // 留着朝向继续用
+            else clearCamPref();
+          }
+          throw err;
+        });
+      });
+    }
+    var prefMode = pref ? facingToMode(pref.facing) : '';
+    if (prefMode && prefMode !== DEFAULT_FACING) {
+      steps.push(function () { return startScanner({ facingMode: prefMode }); });
+    }
+
+    steps.push(
+      function () { return startScanner({ facingMode: DEFAULT_FACING }); },
+      function () { return startScanner({ facingMode: 'user' }); },
+      function () {
+        return listCameras().then(function (list) {
+          if (!list.length) throw new Error('NotFoundError: no video input');
+          return startScanner({ deviceId: list[0].id });
+        });
       }
-      failCamera(err);
-    });
+    );
+
+    var idx = 0;
+    var lastErr = null;
+
+    function tryNext() {
+      if (idx >= steps.length) { failCamera(lastErr); return Promise.resolve(); }
+      var step = steps[idx++];
+      return Promise.resolve().then(step).catch(function (err) {
+        lastErr = err;
+        if (!isConstraintError(err)) { failCamera(err); return; }
+        return tryNext();
+      });
+    }
+
+    return tryNext();
   }
 
   /** 相机识别失败后自动恢复取景：仍在扫码阶段才重启，避免停在没有画面的死界面 */
@@ -1639,6 +1736,8 @@
         camDeviceId = next.id;
         camIndex = nextIdx;
         camSwitching = false;
+        // 记住这次手动选择：下次打开扫码页直接用它（切换失败时不会走到这里）
+        saveCamPref(next.id, labelFacing(next.label));
         updateCamSwitchUI();
       })
       .catch(function (err) {
