@@ -334,7 +334,7 @@
 
       p_scanTitle: '扫描我的二维码',
       p_openCam: '打开相机扫描',
-      p_camTip: '把码放进框内，大小约占框的一半，自动识别',
+      p_camTip: '识别中…',
       p_camStarting: '正在启动相机…',
       p_camDenied: '相机权限被拒绝，请在浏览器设置中允许访问相机，或改用下方手动输入',
       p_camNotFound: '未检测到相机设备，请改用下方手动输入',
@@ -410,7 +410,7 @@
       /* 奖品页（规则之后、本局开始之前） */
       p_prizePageTitle: '本场奖品',
       p_prizeLimit: '限时 {n} 秒',
-      p_prizeBonusHint: '若结果是 {n} 只羊时，{prize}',
+      p_prizeBonusHint: '若结果是 {n} 只羊时，当局参加者可额外获得 {prize}',
       p_prizeWaiting: '等待工作人员开始本局…',
       p_prizeWaitHint: '本局开始后会自动进入提交预测，请留在本页面等候。',
       p_prizeEmpty: '本场奖品还在准备中',
@@ -418,7 +418,6 @@
 
       /* 场次选择 */
       p_sessionLabel: '场次',
-      p_sessionRound: '{name} · 第 {n} 轮',
       p_pickTitle: '选择场次',
       p_pickHint: '选择你所在的场次需输入场次口令；选错场次看不到本场的开奖结果。',
       p_noSession: '当前没有可参与的场次，请等待工作人员开启',
@@ -780,7 +779,7 @@
 
       p_scanTitle: '掃描我的二維碼',
       p_openCam: '打開相機掃描',
-      p_camTip: '把碼放進框內，大小約佔框的一半，自動識別',
+      p_camTip: '識別中…',
       p_camStarting: '正在啟動相機…',
       p_camDenied: '相機權限被拒絕，請在瀏覽器設定中允許訪問相機，或改用下方手動輸入',
       p_camNotFound: '未偵測到相機裝置，請改用下方手動輸入',
@@ -856,7 +855,7 @@
       /* 獎品頁（規則之後、本局開始之前） */
       p_prizePageTitle: '本場獎品',
       p_prizeLimit: '限時 {n} 秒',
-      p_prizeBonusHint: '若結果是 {n} 隻羊時，{prize}',
+      p_prizeBonusHint: '若結果是 {n} 隻羊時，當局參加者可額外獲得 {prize}',
       p_prizeWaiting: '等待工作人員開始本局…',
       p_prizeWaitHint: '本局開始後會自動進入提交預測，請留在本頁面等候。',
       p_prizeEmpty: '本場獎品還在準備中',
@@ -864,7 +863,6 @@
 
       /* 場次選擇 */
       p_sessionLabel: '場次',
-      p_sessionRound: '{name} · 第 {n} 輪',
       p_pickTitle: '選擇場次',
       p_pickHint: '選擇你所在的場次需輸入場次口令；選錯場次看不到本場的開獎結果。',
       p_noSession: '當前沒有可參與的場次，請等待工作人員開啟',
@@ -1246,7 +1244,7 @@
 
       p_scanTitle: 'Scan my QR code',
       p_openCam: 'Open camera to scan',
-      p_camTip: 'Fit the code inside the frame, about half its width',
+      p_camTip: 'Scanning…',
       p_camStarting: 'Starting camera…',
       p_camDenied: 'Camera permission denied. Allow camera access in browser settings, or enter manually below',
       p_camNotFound: 'No camera device found. Please enter manually below',
@@ -1322,7 +1320,7 @@
       /* Prize page (after the rules, before the round starts) */
       p_prizePageTitle: "Prizes for this session",
       p_prizeLimit: 'Time limit: {n}s',
-      p_prizeBonusHint: 'If the result is {n} sheep, {prize}',
+      p_prizeBonusHint: 'If the result is {n} sheep, participants can recieve additional {prize}',
       p_prizeWaiting: 'Waiting for staff to start this round…',
       p_prizeWaitHint: 'You will be moved to prediction automatically once the round starts — please stay on this page.',
       p_prizeEmpty: 'Prizes for this session are still being prepared',
@@ -1330,7 +1328,6 @@
 
       /* Session picker */
       p_sessionLabel: 'Session',
-      p_sessionRound: '{name} · Round {n}',
       p_pickTitle: 'Choose session',
       p_pickHint: 'Enter the session passcode to pick your session; the wrong session shows the wrong results.',
       p_noSession: 'No session available. Please wait for staff to open one',

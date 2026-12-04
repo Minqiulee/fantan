@@ -471,13 +471,6 @@
     $('statusPill').className = 'status-pill ' + meta.cls;
     $('statusText').textContent = meta.text();
 
-    // 场次 + 轮次标题（未选场次时留空）
-    $('roundInfo').textContent = (sid && s)
-      ? t('p_sessionRound', { name: s.session.name, n: s.round })
-        + (s.locked ? t('p_locked') : t('p_inProgress'))
-        + (seat ? ' · ' + t('p_seatNo', { n: seat.no }) : '')
-      : '';
-
     $('cardSession').classList.toggle('hidden', !(picking || ph === 'pick'));
     $('cardSeat').classList.toggle('hidden', picking || ph !== 'seat');
     $('cardScan').classList.toggle('hidden', picking || ph !== 'unreg');
