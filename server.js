@@ -148,6 +148,33 @@ function betClosedFor(player, now = Date.now()) {
   return now > Number(player.betStartedAt) + BET_WINDOW_MS + BET_GRACE_MS;
 }
 
+/** 本轮是否已因超时被关单（终态，落库在 player.expired_at）。
+ *
+ * 为什么要单独一个字段，而不是「到期了就算超时」：
+ *   - 窗口是按登记/开局时间算的，进程重启、场次关停之后再看这条行，永远「已到期」。
+ *     但只要员工没锁轮，玩家端在提交页停留再久也不该被判定成超时——判定必须由
+ *     服务端在扫描时显式做出并落库，客户端只读这个结论。
+ *   - 这个字段一旦写下就不再回退（只有开新一轮清空玩家表时自然消失），
+ *     所以「超时 → 等待开奖」是一条单向的状态边，不会因为它而被拉回提交页。 */
+function closedByTimeout(player) {
+  return !!player && player.expiredAt != null;
+}
+
+/** 玩家端还停留在「提交预测」页的判定：本轮未提交、也还没被超时关单。
+ *  这两个条件同时成立，客户端 phase() 才会渲染 ready 页。 */
+function awaitingBet(player) {
+  if (!player) return false;
+  return player.submittedAt == null && !closedByTimeout(player);
+}
+
+/** 提交截止这件事对玩家是否已经发生的统一口径（二选一）：
+ *    1. 提交成功（submittedAt 非空）—— 正常提交 / 超时自动提交都算；
+ *    2. 服务端已按下超时关闭（expiredAt 非空）—— 连一项都没选的人走的也是这条路。
+ *  两者任一成立，客户端就应该离开提交页进入等待开奖，而不是停在原地干等。 */
+function betSettled(player) {
+  return !!player && (player.submittedAt != null || closedByTimeout(player));
+}
+
 /* 大屏（/bigscreen）默认公开：现场投屏直接打开即可，不弹登录/口令。
  * 代价是「拿到 URL 的人都能看到开奖前每个人的选项」，所以这里留一个开关：
  * 设 BIGSCREEN_PUBLIC=0 即恢复「仅有效员工 token 可见」。
@@ -625,6 +652,31 @@ function mergeDraft(sid, pid, d, seq) {
   return putDraft(sid, pid, { oe: d.oe, num: d.num, seq: d.seq, at: d.at || Date.now() });
 }
 
+/** 快照里有草稿但内存里没有（实例重启 / 别的实例广播丢失）：补回内存。
+ *
+ *  玩家点选项时会打 PUT /api/pick，那一次已经落进了快照（player.odd_even / number 是
+ *  「当前选择」，submitted_at 为空即表示还没确认）。进程重启后内存草稿没了，
+ *  如果只信 draftStore，到期时这个人的选择就会被当成「一项都没选」而作废。
+ *  这里按快照补齐，序号取一个比当前水位大的值，避免随后到达的旧请求把新值盖回去。 */
+function reseedSessionDrafts(session) {
+  if (!session || session.number != null) return 0;
+  let n = 0;
+  for (const p of Object.values(session.players)) {
+    if (!awaitingBet(p)) continue;
+    if (draftOf(session.id, p.id)) continue;
+    if (p.oddEven == null && p.number == null) continue;   // 快照里也没选：确实是「一项都没选」
+    const seq = Math.max(draftSeqOf(session.id, p.id), 0) + 1;
+    putDraft(session.id, p.id, {
+      oe: p.oddEven == null ? null : p.oddEven,
+      num: p.number == null ? null : p.number,
+      seq,
+      at: p.registeredAt
+    });
+    n += 1;
+  }
+  return n;
+}
+
 function markDraftDirty(sid, pid) {
   let set = draftPending.get(sid);
   if (!set) { set = new Set(); draftPending.set(sid, set); }
@@ -696,81 +748,138 @@ function pendingDraftsOf(session) {
   m.forEach((d, pid) => {
     const p = session.players[pid];
     if (!p || p.leftAt != null || p.submittedAt != null) return;
+    if (closedByTimeout(p)) return;   // 已按下超时关闭：不可能再确认，不该挡住开奖
     out.push({ pid, oddEven: d.oe, number: d.num, seq: d.seq, at: d.at });
   });
   return out.sort((a, b) => a.at - b.at);
 }
 
-/* ---------------- 下注倒计时到期：自动提交 ----------------
+/* ---------------- 下注倒计时到期：自动提交 + 超时关单 ----------------
  *
- * 玩家点了选项但没按「提交」时，草稿只在进程内存里（不落库）。倒计时结束时必须把它
- * 转成正式提交，否则「超时未提交就按当前选择自动提交」根本无从谈起。
+ * 到期时每个人只有两种结局，且**都必须在这里落地**，否则玩家端会停在提交页
+ * 一直等下去（没有提交就没有状态变更，也就没有广播）：
+ *
+ *   1. 本轮有选择（草稿里有单双或数字）→ 转成正式提交，submittedAt 落地，
+ *      等同「正常提交」，之后一起走等待开奖；
+ *   2. 本轮一项都没选（压根没动手 / 草稿已被撤销）→ 写 expiredAt 作为终态，
+ *      不产生提交（归档里仍记为未参赛），客户端据 expiredAt 进同一个等待界面。
+ *
+ * 原来的实现只做第 1 种，第 2 种的人没有任何落库变更 —— 页面既收不到广播，
+ * 本地 phase 又永远算成「未提交」，于是一直停在提交页等一个不会来的结果。
  *
  * 设计取舍：
  *   - 只认每个玩家自己的窗口（登记时刻 + BET_WINDOW_MS），不受别人提交快慢影响
- *   - 每个实例只扫自己内存里有草稿的场次；草稿会经 PUB/SUB 复制到其他实例，
- *     所以任何一台实例都能完成它看到的那些玩家的自动提交
- *   - 落库仍走 store.mutate：CAS 保证同一条玩家不会因为多实例 / 重复扫描被提交两次
- *   - 已提交 / 已离开 / 一项都没选的玩家跳过；没选的那一项保持 null（开奖判未中）
+ *   - 草稿会经 PUB/SUB 复制到其他实例；但「没选的人」根本没有草稿可复制，
+ *     所以扫描不能只扫本地内存草稿，也不能依赖场次内出现过的草稿，
+ *     必须按「本轮快照里还没落定的在场玩家」整体推进（见 sweepAutoSubmit）
+ *   - 落库仍走 store.mutate：CAS 保证同一条玩家不会因为多实例 / 重复扫描被处理两次
+ *   - 已提交 / 已离开的玩家跳过；已按下超时关闭的玩家再次扫描时不会再产生写入
  */
 async function autoSubmitExpired(sid, drafts) {
   const out = await store.mutate(sid, (s) => {
-    if (s.status !== 'open' || s.number != null) return { skip: true, result: { count: 0, pids: [] } };
+    if (s.number != null) return { skip: true, result: { count: 0, expired: 0, pids: [] } };
     const now = Date.now();
     const pids = [];
-    for (const [pid, d] of drafts) {
-      const p = s.players[pid];
-      if (!p || p.leftAt != null || p.submittedAt != null) continue;
+    let expired = 0;
+    for (const p of Object.values(s.players)) {
+      // 已提交：正常提交或前几轮扫描的自动提交，都可能早于本次扫描
+      if (p.submittedAt != null) continue;
+      // 已按下超时关闭：终态，重复扫描不再写库（否则每秒一次白写 + 白广播）
+      if (closedByTimeout(p)) continue;
       if (!betClosedFor(p, now)) continue;
-      if (!d || (d.oe == null && d.num == null)) continue;
-      // 部分选择照原样提交：没选的那一项留 null，开奖时按未中处理
-      p.oddEven = d.oe == null ? null : d.oe;
-      p.number = d.num == null ? null : Number(d.num);
-      p.submittedAt = now;
-      p.leftAt = null;
-      pids.push(pid);
+
+      const d = drafts ? drafts.get(p.id) : null;
+      const hasDraft = !!d && (d.oe != null || d.num != null);
+      if (hasDraft) {
+        // 部分选择照原样提交：没选的那一项留 null，开奖时按未中处理
+        p.oddEven = d.oe == null ? null : d.oe;
+        p.number = d.num == null ? null : Number(d.num);
+        p.submittedAt = now;
+        p.leftAt = null;
+        pids.push(p.id);
+        continue;
+      }
+
+      // 一项都没选：按老口径「未参赛」处理，但必须给出终态，
+      // 否则这个人会一直挂在提交页。人来过现场（草稿都没撤）就顺手把人放回名单：
+      // 超时前一刻离开的，仍然算本轮参与过（归档里 submitted=false），
+      // 不这么做会出现「人明明在现场，名单里却没有他」。
+      p.expiredAt = now;
+      if (d) p.leftAt = null;
+      expired += 1;
     }
-    if (!pids.length) return { skip: true, result: { count: 0, pids } };
-    return { result: { count: pids.length, pids } };
+    if (!pids.length && !expired) return { skip: true, result: { count: 0, expired: 0, pids: [] } };
+    return { result: { count: pids.length, expired, pids } };
   });
 
-  if (out.notFound || !out.result || !out.result.count) return;
+  if (out.notFound || !out.result) return;
+  const autoSubmitted = out.result.count;
+  const autoExpired = out.result.expired;
+  if (!autoSubmitted && !autoExpired) return;
+
   // 草稿使命结束：从内存里摘掉（随后广播的 draft 补丁也会把它标成 null）。
   // 同时把「已清空」发布给其他实例，避免它们的内存里留着一条永远不会再用的草稿。
   const drops = [];
-  out.result.pids.forEach((pid) => {
+  (out.result.pids || []).forEach((pid) => {
     const seq = draftSeqOf(sid, pid);
     dropDraft(sid, pid);
     drops.push({ pid, draft: null, seq });
   });
-  publishDrafts(sid, drops);
-  console.log('[bet] 倒计时结束，自动提交 ' + out.result.count + ' 人 sid=' + sid);
+  if (drops.length) publishDrafts(sid, drops);
+  if (autoSubmitted) console.log('[bet] 倒计时结束，自动提交 ' + autoSubmitted + ' 人 sid=' + sid);
+  if (autoExpired) console.log('[bet] 倒计时结束，未选按超时关闭 ' + autoExpired + ' 人 sid=' + sid);
   await audit(null, 'system', 'bet_auto_submit', {
     sid,
-    detail: { round: out.session ? out.session.round : null, count: out.result.count }
+    detail: {
+      round: out.session ? out.session.round : null,
+      count: autoSubmitted,
+      expired: autoExpired
+    }
   });
 }
 
-/** 扫一遍本地有草稿的场次：只有「窗口已到期」的玩家会被自动提交。
- *  先用读缓存做一次廉价判断（没有到期的人就完全不碰库），命中才进 store.mutate；
- *  缓存可能落后几秒，落后只会让写入晚一拍 —— 在线玩家的客户端自己也会在同一刻提交。 */
+/** 扫一遍「本轮还没落定」的场次：把到期玩家统一推进到终态（自动提交或超时关闭）。
+ *
+ *  与旧实现的区别（也是这次修复的核心）：
+ *    - 不再以 draftStore 为驱动。没选的人本来就没有草稿；草稿进程内存也可能因重启丢失。
+ *      继续只扫草稿，这些人就永远进不了终态。改成扫场次快照：是否有人到期由玩家行本身判断。
+ *    - 不再要求场次 status === 'open'：场次被关停时没锁轮，到期的玩家同样要收到终态，
+ *      否则他们停在提交页，永远等不到「本场已结束」以外的任何反馈。
+ *    - status === 'open' 时顺带把内存草稿补回 draftStore（重启后草稿丢失的兜底），
+ *      保证「到期自动提交」不会因为实例重启而把玩家的选择丢掉。
+ *    - 先用读缓存做一次廉价判断（没有到期的人完全不碰库），命中才进 store.mutate。
+ */
 async function sweepAutoSubmit() {
   const now = Date.now();
-  for (const sid of Array.from(draftStore.keys())) {
-    const drafts = draftStore.get(sid);
-    if (!drafts || drafts.size === 0) continue;
+  let list;
+  try {
+    list = await store.list();
+  } catch (e) {
+    console.error('[bet] 扫描场次失败:', e && e.message ? e.message : e);
+    return;
+  }
+  for (const item of list) {
+    let closed = item.status !== 'open';
+    let s = null;
     try {
-      const s = await store.load(sid);
-      if (!s || s.status !== 'open' || s.number != null) continue;
+      if (closed) {
+        // 关停的场次也要判一次，但只需要确认「有没有还没落定且已到期的人」
+        s = await store.load(item.id);
+      } else {
+        closed = item.number != null;
+        s = closed ? null : await store.load(item.id);
+      }
+      if (closed || !s) continue;
       let due = false;
-      for (const pid of drafts.keys()) {
-        const p = s.players[pid];
-        if (p && p.leftAt == null && p.submittedAt == null && betClosedFor(p, now)) { due = true; break; }
+      for (const p of Object.values(s.players)) {
+        if (awaitingBet(p) && betClosedFor(p, now)) { due = true; break; }
       }
       if (!due) continue;
-      await autoSubmitExpired(sid, drafts);
+      // 快照里有草稿但内存里没有（实例重启）：先把它们补回去，自动提交才有内容可提交
+      reseedSessionDrafts(s);
+      await autoSubmitExpired(item.id, draftStore.get(item.id));
     } catch (e) {
-      console.error('[bet] 自动提交失败 sid=' + sid + ':', e && e.message ? e.message : e);
+      console.error('[bet] 自动提交/超时关闭失败 sid=' + item.id + ':', e && e.message ? e.message : e);
     }
   }
 }
@@ -960,6 +1069,12 @@ function buildStatePayload(session, pid, view) {
       // 本人这一刻的下注窗口：玩家端顶部倒计时、提交截止与自动提交都以它为准
       // （没有起点 = 倒计时机制之前的历史行，给 null，前端不显示倒计时、不限时）
       bet: betWindowOf(me),
+      // 本轮是否已被超时关闭（终态）。玩家端 phase() 用它把「超时且未提交」
+      // 也推进到等待开奖页 —— 不再区分「没选」和「选了没提交成功」：
+      // 两者都不参赛，都不该停在提交页。
+      expiredAt: me.expiredAt != null ? me.expiredAt : null,
+      // 下注是否已落定（提交成功 或 已超时关闭）。客户端据此判定是否还需要停在提交页。
+      betSettled: betSettled(me),
       // 草稿只在内存：刷新/重连后靠它把选择恢复出来，避免玩家以为白点了
       draft: myDraft ? { oe: myDraft.oe, num: myDraft.num, seq: myDraft.seq } : null
     } : null
@@ -1725,23 +1840,28 @@ function bigscreenPlayers(session) {
     const completed = (session.identities[p.id] || {}).completedRounds || 0;
     const submitted = p.submittedAt != null;
     const d = submitted ? null : (drafts && drafts.get(p.id)) || null;
+    // 已超时关闭：本轮到此为止，不能再显示成「选了没确认」等人来点，
+    // 否则员工端会一直提示「有草稿待确认」，而那个人其实已经进了等待开奖页。
+    const expired = !submitted && closedByTimeout(p);
     return {
       id: p.id,
       maskedId: p.maskedId,
       seatNo: p.seatNo,
-      status: submitted ? 'submitted' : (d ? 'draft' : 'none'),
+      status: submitted ? 'submitted' : (expired ? 'expired' : (d ? 'draft' : 'none')),
       oe: submitted ? p.oddEven : (d ? d.oe : null),
       num: submitted ? p.number : (d ? d.num : null),
-      draftOddEven: d ? d.oe : null,
-      draftNumber: d ? d.num : null,
-      draftSeq: d ? d.seq : null,
-      draftAt: d ? d.at : null,
+      draftOddEven: expired ? null : (d ? d.oe : null),
+      draftNumber: expired ? null : (d ? d.num : null),
+      draftSeq: expired ? null : (d ? d.seq : null),
+      draftAt: expired ? null : (d ? d.at : null),
       oddEven: p.oddEven,
       number: p.number,
       submitted,
+      expired,
       isVeteran: completed >= 1,
       registeredAt: p.registeredAt,
-      submittedAt: p.submittedAt
+      submittedAt: p.submittedAt,
+      expiredAt: p.expiredAt != null ? p.expiredAt : null
     };
   });
 }
@@ -2754,7 +2874,10 @@ async function handleApi(req, res, url) {
       }
       // 倒计时结束即截止：到期后只能由服务端把「已选内容」自动提交，
       // 客户端再发人工提交一律拒绝（含在途容差，见 betClosedFor）。
-      if (betClosedFor(p)) {
+      // 唯一的例外是下面这条：本轮已被判成「超时且未提交」终态，而玩家手里还有
+      // 一份服务端没收到的选择（请求在路上 / 重连后补发）。这是截止时那一刻的
+      // 真实选择，接受它等价于服务端的自动提交，不会让任何人越过截止时间改答案。
+      if (betClosedFor(p) && !closedByTimeout(p)) {
         return { abort: { status: 409, body: { ok: false, code: 'bet_closed', bet: betWindowOf(p) } } };
       }
       // 能提交就说明人在现场：顺手撤销可能残留的离开标记（pagehide 与提交竞态、
@@ -2763,6 +2886,9 @@ async function handleApi(req, res, url) {
       p.oddEven = oe;
       p.number = num;
       p.submittedAt = Date.now();
+      // 提交一旦成立，超时终态就该让位：这轮从「超时未提交」变成「超时自动提交」，
+      // 两者对玩家是同一个等待界面，但对账上必须能分清有没有拿到选择。
+      p.expiredAt = null;
       return { result: { oddEven: oe, number: num, submittedAt: p.submittedAt } };
     });
 

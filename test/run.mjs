@@ -27,6 +27,7 @@ const ALL_FILES = [
   'test/multi-instance.test.mjs',
   'test/pick.test.mjs',
   'test/bet-timer.test.mjs',
+  'test/bet-timeout.test.mjs',
   'test/round-start.test.mjs',
   'test/session-presence.test.mjs',
   'test/multi-instance-presence.test.mjs',

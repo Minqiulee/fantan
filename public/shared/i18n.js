@@ -325,6 +325,7 @@
       p_st_ready: '已登记 · 待预测',
       p_st_prize: '已登录 · 等待开始',
       p_st_wait: '已预测 · 等待开奖',
+      p_st_expired: '已截止 · 等待开奖',
       p_st_done: '已出结果',
       p_st_seat: '待选席位',
 
@@ -369,6 +370,8 @@
 
       p_waitTitle: '已提交 · 等待工作人员开奖',
       p_waitHint: '工作人员确认前不会公布数字，请耐心等待～',
+      p_waitExpiredTitle: '已截止 · 等待工作人员开奖',
+      p_waitExpiredHint: '倒计时结束时未提交，本轮视为未参赛；结果公布后可在本页查看。',
 
       p_resultLab: '本轮开奖数字',
       p_oePred: '单双预测',
@@ -775,6 +778,7 @@
       p_st_ready: '已登記 · 待預測',
       p_st_prize: '已登錄 · 等待開始',
       p_st_wait: '已預測 · 等待開獎',
+      p_st_expired: '已截止 · 等待開獎',
       p_st_done: '已出結果',
       p_st_seat: '待選席位',
 
@@ -819,6 +823,8 @@
 
       p_waitTitle: '已提交 · 等待工作人員開獎',
       p_waitHint: '工作人員確認前不會公布數字，請耐心等待～',
+      p_waitExpiredTitle: '已截止 · 等待工作人員開獎',
+      p_waitExpiredHint: '倒數結束時未提交，本輪視為未參賽；結果公布後可在本頁查看。',
 
       p_resultLab: '本輪開獎數字',
       p_oePred: '單雙預測',
@@ -1245,6 +1251,7 @@
       p_st_ready: 'Registered · Predict',
       p_st_prize: 'Logged in · Waiting to start',
       p_st_wait: 'Predicted · Waiting',
+      p_st_expired: 'Closed · Waiting',
       p_st_done: 'Result out',
       p_st_seat: 'Pick a seat',
 
@@ -1289,6 +1296,8 @@
 
       p_waitTitle: 'Submitted · Waiting for staff to draw',
       p_waitHint: 'The number stays hidden until staff confirms. Please wait～',
+      p_waitExpiredTitle: 'Closed · Waiting for staff to draw',
+      p_waitExpiredHint: 'Nothing was submitted before the deadline, so this round does not count. The result will appear here.',
 
       p_resultLab: 'This round\'s number',
       p_oePred: 'Odd/Even guess',

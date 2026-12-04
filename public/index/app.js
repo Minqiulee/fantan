@@ -334,15 +334,35 @@
   /* ---------- 状态判定 ---------- */
   /* prize：已登录、本局还没开始（员工端未点「开始本局」）→ 停在奖品页等待。
      这是「登录 → 规则 → 奖品 → 等待开始 → 提交预测」里那个等待态，
-     由服务端 started 决定，玩家端自己不能越过。 */
+     由服务端 started 决定，玩家端自己不能越过。
+
+     ready 的终点只有两个，且都通向 wait（没有第三条「停在原地」的分支）：
+       1. 提交成功（含服务端到期自动提交）→ me.submitted；
+       2. 提交截止且玩家端没有可提交内容（一项都没选）→ 到点后本地即可判定，
+          服务端同时落 expiredAt 作为终态。
+     超时不等于留在提交页：截止后再留在 ready 只会让按钮永远禁用、页面永远等下去。 */
+
+  /** 本轮提交是否已经落定（提交成功 / 超时关闭），与服务端 betSettled 同口径 */
+  function settled(s) {
+    if (!s || !s.me) return false;
+    return !!s.me.submitted || !!s.me.expiredAt;
+  }
+
   function phase(s) {
     if (!sid) return 'pick';                   // 还没选场次（或本场已结束被清空）
     if (!seat) return 'seat';                  // 本机还没加入本场次（需选席位）
     if (!s || !s.me) return 'unreg';           // 未扫码（或新一轮）
     if (!s.started) return 'prize';            // 已登录、本局未开始
-    if (!s.me.submitted) return 'ready';       // 已登记待预测（部分选择也算已提交，见 me.submitted）
-    if (!s.locked) return 'wait';              // 已预测等待开奖
+    if (!settled(s) && !betExpired()) return 'ready';   // 已登记待预测（部分选择也算已提交，见 settled）
+    if (!s.locked) return 'wait';              // 已预测 / 已超时关闭，等待开奖
     return 'done';                             // 已出结果
+  }
+
+  /** 当前是否「超时进入等待」：等待页据此换一套文案（未参赛，不展示预测）
+   *  只认服务端落库的超时终态，本地倒计时归零不算 —— 那一刻服务端可能正准备
+   *  自动提交该玩家的选择，先把预测藏起来再冒出来会闪。 */
+  function waitByTimeout() {
+    return !!(state && state.me && !state.me.submitted && state.me.expiredAt);
   }
 
   var PHASE_META = {
@@ -436,24 +456,32 @@
     if (tag) tag.classList.toggle('hidden', remain > 0);
 
     if (remain <= 0) {
-      applyBetLockedUI();
-      if (betReady()) autoSubmitOnTimeout();
+      // 到点：先尽力把当前选择交上去（多一层兜底，服务端扫描是权威）。
+      if (betReady() && autoSubmitOnTimeout()) return;   // 已发出：等服务端落库后由 state 推进
+      // 没有可提交的内容（一项都没选）：本轮不会再有提交，直接进等待开奖页。
+      // 这是本次修复的关键 —— 旧实现在这里什么都不做，页面就停在提交页不动了。
+      if (state && phase(state) === 'ready') render();
     }
   }
 
-  /** 归零：把界面上当前的（可能只是部分的）选择交上去 */
+  /** 归零：把界面上当前的（可能只是部分的）选择交上去
+   *
+   *  返回是否真的发出了请求。调用方用它决定要不要立刻重画界面：
+   *  - 发出了：等服务端落库后再靠 state 推进（本地不抢跑，避免预测卡片闪现）；
+   *  - 没发出（一项都没选）：本地已经能确定「本轮不会再提交了」，直接进等待页。 */
   function autoSubmitOnTimeout() {
-    if (!state || !state.me || !sid || !pid) return;
+    if (!state || !state.me || !sid || !pid) return false;
     var key = sid + '|' + state.round + '|' + state.me.id;
-    if (betAutoKey === key) return;
+    if (betAutoKey === key) return false;
     var oe = selOE, n = selNum;
     if (!oe && n == null) {          // 界面还没恢复（例如刚刷新），用本地草稿兜底
       var d = readLocalDraft();
       if (d) { oe = d.oe; n = d.num; }
     }
-    if (!oe && n == null) return;    // 一项都没选：没有可自动提交的内容
+    if (!oe && n == null) return false;   // 一项都没选：没有可自动提交的内容
     betAutoKey = key;
     submitPrediction(oe || null, n == null ? null : n, true);
+    return true;
   }
 
   /* ---------- 渲染 ---------- */
@@ -469,7 +497,8 @@
     var ph = phase(s);
     var meta = PHASE_META[ph];
     $('statusPill').className = 'status-pill ' + meta.cls;
-    $('statusText').textContent = meta.text();
+    // 超时进入等待的玩家改口径：他没「预测」，只是等结果，状态条不能写成「已预测」
+    $('statusText').textContent = (ph === 'wait' && waitByTimeout()) ? t('p_st_expired') : meta.text();
 
     $('cardSession').classList.toggle('hidden', !(picking || ph === 'pick'));
     $('cardSeat').classList.toggle('hidden', picking || ph !== 'seat');
@@ -512,6 +541,12 @@
       $('myPred').innerHTML =
         '<div class="chip">' + esc(t('p_oeCol')) + ' <b>' + esc(oeTxt) + '</b></div>' +
         '<div class="chip">' + esc(t('p_numCol')) + ' <b>' + esc(numTxt) + '</b></div>';
+      // 超时进入等待的人，本轮没有可展示的预测：换成「已截止 · 未参赛」的说法，
+      // 否则会出现一张全是「未选」的预测卡，像是在说自己选了还是没选清楚。
+      var timeoutWait = waitByTimeout();
+      $('myPred').classList.toggle('hidden', timeoutWait);
+      $('waitTitle').textContent = t(timeoutWait ? 'p_waitExpiredTitle' : 'p_waitTitle');
+      $('waitHint').textContent = t(timeoutWait ? 'p_waitExpiredHint' : 'p_waitHint');
     }
 
     if (ph === 'done') renderResult(s);

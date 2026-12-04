@@ -41,6 +41,12 @@ function state(pid) {
   return api.get(q('/api/state') + '&pid=' + encodeURIComponent(memberRef(pid)));
 }
 
+/** 大屏视图：员工端判断「谁选了没确认」用它，超时关闭的人必须单独归类 */
+function board() {
+  return api.get('/api/state?sid=' + encodeURIComponent(sid)
+    + '&token=' + encodeURIComponent(token) + '&view=bigscreen');
+}
+
 /** 提交需要自定义 header，makeClient 只封了 body。 */
 async function submit(pid, oddEven, number, idemKey) {
   const r = await fetch(base + '/api/submit', {
@@ -165,6 +171,89 @@ test('超时仍未提交 → 服务端自动提交已选内容', async () => {
   assert.equal(s.body.me.oddEven, '双');
   assert.equal(s.body.me.number, 6);
   assert.equal(s.body.me.draft, null, '自动提交后草稿要清掉');
+  // 提交成功的人不该被标成「超时关闭」：两者对界面是同一个等待页，
+  // 但对账要能分清「拿到选择了」和「什么都没拿到」
+  assert.equal(s.body.me.expiredAt, null, '自动提交不算超时关闭');
+  assert.equal(s.body.me.betSettled, true);
+});
+
+test('超时且一项都没选 → 同样进入等待态（expiredAt 终态，不产生提交）', async () => {
+  await freshStart();
+  await scan(api, sid, ut, 'B4');   // 复用 B4：换轮次后它是一条全新的玩家行
+  await scan(api, sid, ut, 'B7');   // 同轮再放一个「什么都没选」的人，B4 拿来验补交
+  // 不选任何东西，直接等窗口 + 容差 + 扫描周期
+  await sleep(WINDOW_MS + GRACE_MS + 1500);
+
+  const s = await state('B4');
+  assert.equal(s.body.me.submitted, false, '没选就不该出现「已提交」');
+  assert.ok(s.body.me.expiredAt > 0, '必须落一个超时终态，否则玩家端会一直停在提交页');
+  assert.equal(s.body.me.betSettled, true, '超时关闭与提交同属「已落定」');
+  assert.equal(s.body.me.bet.open, false);
+  assert.equal(s.body.locked, false, '超时不会替员工开奖');
+
+  // 玩家端 phase() 的判定：!settled && !betExpired() 才停在 ready
+  const wouldStayReady = !s.body.me.betSettled && s.body.me.bet.open;
+  assert.equal(wouldStayReady, false, '超时后不得停留在提交页');
+
+  // 终态是单向的：再等几秒、再扫几轮，不能被「重新打开」
+  await sleep(1500);
+  const again = await state('B4');
+  assert.equal(again.body.me.expiredAt, s.body.me.expiredAt, '超时关闭时刻不能被重复刷新');
+  assert.equal(again.body.me.submitted, false);
+});
+
+test('超时终态之后再提交：接受这一次补偿，终态转为已提交', async () => {
+  // 场景：玩家倒计时最后一秒点了提交，请求在路上时服务端先一步扫到了期。
+  // 这时服务端已经把他判成「超时未提交」，但客户端手里确实握着那一刻的选择。
+  // 这份选择不能丢 —— 否则玩家点了提交却既没成绩、也没提示。
+  const sub = await submit('B4', '单', 7, 'idem-late-b4');
+  assert.equal(sub.status, 200, '超时终态应接受这一次补偿提交：' + JSON.stringify(sub.body));
+  assert.equal(sub.body.ok, true);
+
+  const s = await state('B4');
+  assert.equal(s.body.me.submitted, true);
+  assert.equal(s.body.me.oddEven, '单');
+  assert.equal(s.body.me.number, 7);
+  assert.equal(s.body.me.expiredAt, null, '补偿提交后终态让位给「已提交」');
+  assert.equal(s.body.me.betSettled, true);
+
+  // 只放行一次：同一轮再来一条视为重复提交以外的越权补交
+  const again = await submit('B4', '双', 2, 'idem-late-b4-again');
+  assert.equal(again.status, 409, '已经提交过就不能再改：' + JSON.stringify(again.body));
+  assert.equal(again.body.code, 'already_submitted');
+});
+
+test('开奖：超时关闭的人记未参赛，不计入已提交', async () => {
+  // 锁定前的最后一眼：员工端看到的是「超时关闭」，不是「选了没确认」
+  const bs = await board();
+  const b7 = bs.body.players.find((p) => p.id === memberRef('B7'));
+  assert.ok(b7, 'B7 必须还在场（超时不是离场）');
+  assert.equal(b7.status, 'expired', '超时关闭不能被显示成 draft');
+  assert.equal(b7.expired, true);
+  assert.equal(b7.submitted, false);
+
+  const c = await api.post('/api/confirm', { token, sid, number: 1, ackPending: true });
+  assert.equal(c.status, 200, '锁定：' + JSON.stringify(c.body));
+
+  const csv = await exportCsv(api, token, { level: 'detail' });
+  const t = toTable(csv.text);
+  const b4 = t.records.find((r) => r['会员号'] === memberRef('B4'));
+  assert.ok(b4, 'CSV 应有 B4 的明细（人还在场）');
+  assert.equal(b4['是否提交'], '是', '补偿提交过的人算参赛');
+  assert.equal(b4['预测数字'], '7');
+
+  const locked = await state('B4');
+  assert.equal(locked.body.locked, true, '开奖后照常进结果页');
+
+  // 大屏视图：锁定后照常给出选项，但「超时关闭」这个归类在锁定前就已经生效过，
+  // 这里补充验证锁定后 submitted 仍为 true、expired 不会被重新写。
+  assert.equal(locked.body.me.betSettled, true);
+
+  // 同一轮里那个什么都没选的人：人和明细都还在场，只是「未参赛」
+  const arch = t.records.find((r) => r['会员号'] === memberRef('B7'));
+  assert.ok(arch, 'CSV 应有 B7 的明细（超时不是离场）');
+  assert.equal(arch['是否提交'], '否', '超时未选 = 未参赛');
+  assert.equal(arch['预测单双'], '');
 });
 
 test('开奖判定逐项独立：没选的那一项按未中，另一项照常命中', async () => {

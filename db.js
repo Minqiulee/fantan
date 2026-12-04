@@ -416,6 +416,7 @@ async function initDbUnlocked(p) {
       bet_started_at BIGINT,                -- 本轮下注倒计时起点（登记成功那一刻；null = 倒计时机制之前的历史行）
       submitted_at  BIGINT,                 -- 提交预测时间戳（毫秒；非空即「已提交」，是参赛的唯一凭据）
       left_at       BIGINT,                 -- 离开现场时间戳（null = 在场；仅大屏展示用）
+      expired_at    BIGINT,                 -- 超时关闭时间戳（非空 = 本轮已过提交截止，再提交也不会被接受）
       PRIMARY KEY (session_id, id)          -- 同一 ID 可同时存在于多个场次
     );
   `);
@@ -423,6 +424,7 @@ async function initDbUnlocked(p) {
   await p.query('ALTER TABLE player ADD COLUMN IF NOT EXISTS member_enc TEXT;');
   await p.query('ALTER TABLE player ADD COLUMN IF NOT EXISTS seat_no INTEGER;');
   await p.query('ALTER TABLE player ADD COLUMN IF NOT EXISTS bet_started_at BIGINT;');
+  await p.query('ALTER TABLE player ADD COLUMN IF NOT EXISTS expired_at BIGINT;');
 
   // 身份档案：一场内一份，跨该场次的轮次累计
   await p.query(`
@@ -646,7 +648,8 @@ function rowToSession(r) {
       registeredAt: Number(p.registered_at),
       betStartedAt: p.bet_started_at != null ? Number(p.bet_started_at) : null,
       submittedAt: p.submitted_at != null ? Number(p.submitted_at) : null,
-      leftAt: p.left_at != null ? Number(p.left_at) : null
+      leftAt: p.left_at != null ? Number(p.left_at) : null,
+      expiredAt: p.expired_at != null ? Number(p.expired_at) : null
     };
   }
   for (const it of r.identities || []) {
@@ -680,7 +683,8 @@ const SNAPSHOT_SQL = `
                'odd_even', p.odd_even, 'number', p.number,
                'registered_at', p.registered_at, 'bet_started_at', p.bet_started_at,
                'submitted_at', p.submitted_at,
-               'left_at', p.left_at) ORDER BY p.registered_at ASC) AS j
+               'left_at', p.left_at,
+               'expired_at', p.expired_at) ORDER BY p.registered_at ASC) AS j
         FROM player p WHERE p.session_id = gs.session_id
     ) pl ON TRUE
     LEFT JOIN LATERAL (
@@ -872,6 +876,7 @@ function playerColumns(players) {
   const betStarts = [];
   const subs = [];
   const lefts = [];
+  const expiries = [];
   for (const pl of players) {
     ids.push(pl.id);
     // enc 由扫码建档 / decodeRow 填充，正常情况必有。缺了就是代码 bug：
@@ -887,8 +892,9 @@ function playerColumns(players) {
     betStarts.push(pl.betStartedAt != null ? Number(pl.betStartedAt) : null);
     subs.push(pl.submittedAt != null ? pl.submittedAt : null);
     lefts.push(pl.leftAt != null ? pl.leftAt : null);
+    expiries.push(pl.expiredAt != null ? Number(pl.expiredAt) : null);
   }
-  return { ids, encs, rounds, seats, oes, nums, regs, betStarts, subs, lefts };
+  return { ids, encs, rounds, seats, oes, nums, regs, betStarts, subs, lefts, expiries };
 }
 
 /**
@@ -1000,22 +1006,24 @@ async function commitSnapshot(sessionId, expectedVersion, session) {
       await client.query(
         `INSERT INTO player
            (session_id, id, member_enc, round, seat_no, odd_even, number, registered_at,
-            bet_started_at, submitted_at, left_at)
+            bet_started_at, submitted_at, left_at, expired_at)
          SELECT $1, u.id, u.enc, u.round, u.seat_no, u.odd_even, u.number, u.registered_at,
-                u.bet_started_at, u.submitted_at, u.left_at
+                u.bet_started_at, u.submitted_at, u.left_at, u.expired_at
            FROM unnest($2::text[], $3::text[], $4::int[], $5::int[],
                        $6::text[], $7::int[],
-                       $8::bigint[], $9::bigint[], $10::bigint[], $11::bigint[])
+                       $8::bigint[], $9::bigint[], $10::bigint[], $11::bigint[],
+                       $12::bigint[])
              AS u(id, enc, round, seat_no, odd_even, number, registered_at,
-                  bet_started_at, submitted_at, left_at)
+                  bet_started_at, submitted_at, left_at, expired_at)
          ON CONFLICT (session_id, id) DO UPDATE SET
            member_enc=EXCLUDED.member_enc,
            round=EXCLUDED.round, seat_no=EXCLUDED.seat_no,
            odd_even=EXCLUDED.odd_even, number=EXCLUDED.number,
            bet_started_at=EXCLUDED.bet_started_at,
-           submitted_at=EXCLUDED.submitted_at, left_at=EXCLUDED.left_at`,
+           submitted_at=EXCLUDED.submitted_at, left_at=EXCLUDED.left_at,
+           expired_at=EXCLUDED.expired_at`,
         [session.id, cols.ids, cols.encs, cols.rounds, cols.seats, cols.oes, cols.nums,
-          cols.regs, cols.betStarts, cols.subs, cols.lefts]
+          cols.regs, cols.betStarts, cols.subs, cols.lefts, cols.expiries]
       );
     }
 

@@ -229,13 +229,14 @@
     </div>
   </div>
 
-  <!-- ③ 等待开奖 -->
+  <!-- ③ 等待开奖（两种进入方式：正常提交 / 倒计时结束仍未提交。
+       两者的落点都是这里 —— 超时不是一个「停住」的状态，而是一条没有回头路的出口。） -->
   <div class="card hidden" id="cardWait">
-    <div class="waiting">
+    <div class="waiting" id="waitBox">
       <div class="spinner"></div>
-      <div style="font-size:19px;font-weight:700;letter-spacing:1px" data-i18n="p_waitTitle">已提交 · 等待工作人员开奖</div>
+      <div class="wait-title" id="waitTitle" style="font-size:19px;font-weight:700;letter-spacing:1px" data-i18n="p_waitTitle">已提交 · 等待工作人员开奖</div>
       <div class="my-pred" id="myPred"></div>
-      <div class="hint" data-i18n="p_waitHint">工作人员确认前不会公布数字，请耐心等待～</div>
+      <div class="hint" id="waitHint" data-i18n="p_waitHint">工作人员确认前不会公布数字，请耐心等待～</div>
     </div>
   </div>
 

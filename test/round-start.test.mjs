@@ -52,6 +52,8 @@ after(async () => {
   if (server) await server.stop();
 });
 
+function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
+
 test('本局未开始时：可以登记，但没有下注窗口', async () => {
   const s = await state();
   assert.equal(s.body.ok, true);
@@ -141,4 +143,16 @@ test('员工端接口需要有效 token', async () => {
   const bad = await api.post('/api/start', { sid, token: 'nope' });
   assert.equal(bad.status, 401);
   assert.equal(bad.body.code, 'unauthorized');
+});
+
+/* 开局后的玩家不能被「到期」误伤：窗口还在走的时候，既不该有超时终态，
+ * 也不该被自动提交（BET_WINDOW_MS 默认 10 分钟，这个文件里没有短窗口）。 */
+test('窗口未到期：等一会儿也不会被判超时', async () => {
+  await sleep(1200);
+  const s = await state('S3');
+  assert.equal(s.body.started, true, '本用例前置：S3 所在场次已开局');
+  assert.equal(s.body.me.submitted, false);
+  assert.equal(s.body.me.expiredAt, null, '没到提交截止就不该有超时终态');
+  const wouldStayReady = !s.body.me.betSettled && s.body.me.bet.open;
+  assert.equal(wouldStayReady, true, '窗口仍开着：玩家端应留在提交页');
 });
