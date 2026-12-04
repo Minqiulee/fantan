@@ -2,7 +2,7 @@
 
 门店现场使用的手机端互动竞猜工具。顾客扫描自己的会员码登记，猜本轮数字的单/双与具体数字；工作人员确认本轮数字后立即开奖，结果实时推送到所有在线设备。参与者凭竞猜结果在门店按规则获取积分。
 
-运营规模：**单场默认 6 个席位（编号 1/2/3/5/6/8，可配 1–64；默认值、编号清单与上下界统一定义在 `lib/seats.js`）**，一位工作人员用一部手机即可主持；同一门店同一时段可**全集群并行 1–4 场**（多实例共享同一份状态），场次可随时新建、切换、关闭，不需改配置或重启（跨场汇总仍待补，见 [6.1 运营模型与容量](#61-运营模型与容量)）。
+运营规模：**单场固定 6 个席位（编号 1/2/3/5/6/8，不可调整；定义在 `lib/seats.js`）**，一位工作人员用一部手机即可主持；同一门店同一时段可**全集群并行 1–4 场**（多实例共享同一份状态），场次可随时新建、切换、关闭，不需改配置或重启（跨场汇总仍待补，见 [6.1 运营模型与容量](#61-运营模型与容量)）。
 
 本项目只负责「登记 → 预测 → 锁定 → 开奖 → 展示」这条链路，**不包含积分记账与发放**，积分体系由门店侧另行实现。
 
@@ -24,7 +24,7 @@
 | 开奖 | 工作人员在员工端点选 0–9 并确认，确认即锁定，不可更改 |
 | 轮次 | 锁定后由工作人员手动开启新一轮，轮次号 +1 |
 | 场次 | 全集群并行 1–4 场；员工登录默认归属一场，可运行时新建 / 切换 / 关闭，状态按场次隔离，SSE 按场次分组推送 |
-| 场次席位 | 每场可配置参与人数（1–64，默认 6；人数对应席位号清单 `1、2、3、5、6、8` 的前 N 项，常量见 `lib/seats.js`），按 `seat` 席位记录落库；设备第一次加入必须选具体席位，绑定跟场次走、跨轮次保留（换轮次不重选）；同一席位只能被一台设备占用，人数上限与已占用席位始终自洽 |
+| 场次席位 | 每场**固定 6 个席位**（编号 `1、2、3、5、6、8`，不可调整，常量见 `lib/seats.js`），按 `seat` 席位记录落库；设备第一次加入必须选具体席位，绑定跟场次走、跨轮次保留（换轮次不重选）；同一席位只能被一台设备占用，人数上限与已占用席位始终自洽 |
 | 玩家场次口令 | 多场并行时，玩家选择 / 切换场次必须输入口令；验证后绑定 12 小时，刷新、重开页面、后续操作都固定在该场次，未再次验证不可切换 |
 | 员工场次口令 | 员工「切换场次 / 新建场次」需输入独立口令（默认 `7777`，`STAFF_SESSION_PASSWORD` 覆盖）；管理员免校验。与登录密码、玩家口令三者互不复用 |
 | 身份档案 | 跨轮次累计每人完成的竞猜轮次数，用于区分「新玩家 / 老玩家」 |
@@ -164,7 +164,7 @@ export DATABASE_URL='postgres://user:pass@db.example.com:5432/postgres?sslmode=r
 
 | 项目 | 设计值 | 说明 |
 |---|---|---|
-| 单场玩家数 | 可配置 1–64，默认 6（`DEFAULT_SEAT_COUNT`，席位号取 `SEAT_NOS` 前 N 项） | 人数上限 = 席位总数，由 `/api/join` 强制校验（不在本场席位清单内的号无法加入）；6–12 仍是场地组织与员工端结算表的舒适区间 |
+| 单场玩家数 | **固定 6**（`SEAT_COUNT`，席位号即 `SEAT_NOS` = 1/2/3/5/6/8） | 人数上限 = 席位总数，由 `/api/join` 强制校验（不在席位清单内的号无法加入，4、7 号位不存在） |
 | 并行场次 | 1–4 场 | 每场由一位工作人员主持，各自独立登录、独立录号、独立开新轮 |
 | 场内轮次 | 不限，连续开轮 | 一场内可反复「锁定 → 开始新一轮」，轮次号在该场内递增 |
 
@@ -187,13 +187,13 @@ export DATABASE_URL='postgres://user:pass@db.example.com:5432/postgres?sslmode=r
 
 一个场次的「参与人数」就是席位总数：创建场次时按席位号清单物化前 N 项 `session_seat` 记录，管理界面可在场次条里调整（见 6.5）。席位号稳定、不重排。
 
-**席位号不连续**：门店现场可用座位编号是 `1、2、3、5、6、8`（4、7 号位不存在），清单定义在 `lib/seats.js` 的 `SEAT_NOS`；人数 N 对应清单前 N 项，由 `seatNosFor()` 换算（扩容超出清单长度时按未占用的正整数顺延补号）。落库的 `seat_no` 直接是这些编号，全链路（`/api/seats`、选座网格、员工端、大屏、CSV）都按服务端返回的实际编号展示，不假设 `1…N`。
+**席位号不连续**：门店现场可用座位编号就是 `1、2、3、5、6、8`（4、7 号位不存在），清单定义在 `lib/seats.js` 的 `SEAT_NOS`，**固定六席、不做任何换算**。落库的 `seat_no` 直接是这些编号，全链路（`/api/seats`、选座网格、员工端、大屏、CSV）都按服务端返回的实际编号展示，不假设 `1…N`。
 
-默认值与上下界只有一处定义：**`lib/seats.js` 的 `SEAT_NOS`（1/2/3/5/6/8）、`DEFAULT_SEAT_COUNT`（= 清单长度 6）、`MIN_SEAT_COUNT`（1）、`MAX_SEAT_COUNT`（64）**，以及配套的 `parseSeatCount()`（严格解析，非法即 null）、`clampSeatCount()`（宽松收敛，用于读库兜底）与 `seatNosFor()`（人数 → 编号清单）。`server.js`、`db.js`、`store.js` 全部引用它；浏览器侧拿不到 CommonJS，改由 `GET /shared/seat-config.js` 下发 `window.SEAT_CONFIG = {defaultCount, min, max}`（管理界面新建场次的预填值即取自它）。改默认人数或座位编号只改这一个文件，不要在各层重新写数字。
+席位定义只有一处：**`lib/seats.js` 的 `SEAT_NOS`（1/2/3/5/6/8）与 `SEAT_COUNT`（= 6）**，配套 `parseSeatCount()`（只认 6）、`isSeatCount()`、`seatNos()`（返回固定清单的副本）。`server.js`、`db.js`、`store.js` 全部引用它；浏览器侧拿不到 CommonJS，改由 `GET /shared/seat-config.js` 下发 `window.SEAT_CONFIG = {count, nos}`。**席位数不可调整**：新建场次恒为 6 席，`/api/session-seats` 已删除。要改席位编号，只改这一个文件（同时改 `test/seat.test.mjs` 的 `FIXED_SEATS` 基线）。
 
 | 动作 | 行为 | 校验 / 失败码 |
 |---|---|---|
-| 配置人数 | 新建场次时指定，默认 6（`DEFAULT_SEAT_COUNT`）；可在管理界面改 | 必须是 1–64 的整数（`invalid_seat_count`）；不能把有人坐的席位挤出目标清单（`seat_count_below_occupied`） |
+| 配置人数 | **固定 6，不可指定**。新建场次带 `seats` 参数会被忽略；`/api/session-seats` 已删除（404） | 不适用（人数不可调） |
 | 设备加入 | 玩家端选一个具体席位 → `POST /api/join` | 第一次必须带 `seatNo`（`seat_required`）；席位已被别的设备占用 → `seat_taken`；号不在本场席位清单内 → `seat_out_of_range`；并发抢同一席位只有一个成功 |
 | 重新加入 | 同一设备再次 `join`（刷新 / 令牌过期 / 换轮次） | 服务端按设备标识找回原席位，即使传了别的 `seatNo` 也不会换座（幂等） |
 | 扫码登记 | 只有已选席位的设备能扫码；会员与席位一一对应 | 未选座 → `seat_required`；同一会员在别的席位重扫 → `member_other_seat`；该席位本轮已有其他玩家 → `seat_member_conflict` |
@@ -425,8 +425,8 @@ CSV 用 UTF-8 BOM + CRLF，Excel 双击不乱码；列头顺序固定，见 7.3�
 | POST | `/api/staff-logout` | token | `{token}` | 注销会话（写 `logout` 日志） |
 | GET | `/api/staff-check` | token | `?token=` | 会话是否仍有效，返回绑定的 `sid`、场次列表与 `user` |
 | GET | `/api/sessions` | — | `?token=` | 场次列表；无 token 只返回进行中的场次，带有效 token 返回含已关闭场次的完整列表 |
-| POST | `/api/session-create` | token(+场景口令) | `{token, name, seats?, sessionPassword}` | 新建场次（上限 4），创建者自动切到新场次，`name` 可省略（自动命名），上限 24 字；`seats` 为参与人数（1–64，默认 6，`invalid_seat_count` 拒绝越界）。`staff` 角色需 `sessionPassword` |
-| POST | `/api/session-seats` | token | `{token, sid, seats}` | 调整场次参与人数（= 席位总数）。不能小于已占用席位的最大号（`409 seat_count_below_occupied` + `maxOccupied/occupied`）；扩容补空席位，缩容只删空席位。返回 `{seatCount, occupied, seats, sessions}`，写 `session_seats` 审计 |
+| POST | `/api/session-create` | token(+场景口令) | `{token, name, sessionPassword}` | 新建场次（上限 4），创建者自动切到新场次，`name` 可省略（自动命名），上限 24 字。**席位固定 6 个**（1/2/3/5/6/8）：旧客户端传 `seats` 会被忽略，不报错。`staff` 角色需 `sessionPassword` |
+| POST | `/api/session-seats` | — | — | **已删除**（返回 404）。席位固定为 1/2/3/5/6/8 六席，人数不可调整 |
 | GET | `/api/seats` | — | `?sid=&ut=&deviceId=` | 席位占用列表 `{seatCount, occupied, seats:[{no,occupied}], mySeat}`；带 `deviceId` 时 `mySeat` 为本机已绑定席位 |
 | POST | `/api/join` | — | `{sid, ut, deviceId, seatNo?}` | 设备加入场次并占一个席位。第一次必须带 `seatNo`（否则 `seat_required`）；已绑定设备幂等返回原席位（传别的号也不换座）；已占用 → `409 seat_taken`；越界 → `409 seat_out_of_range`；并发抢座只有一个成功 |
 | POST | `/api/session-select` | token(+场景口令) | `{token, sid, sessionPassword}` | 切换该员工会话的归属场次，不影响其他员工。`staff` 角色需 `sessionPassword` |
@@ -573,10 +573,8 @@ CSV 用 UTF-8 BOM + CRLF，Excel 双击不乱码；列头顺序固定，见 7.3�
 | `session_limit` | 409 | 进行中场次已达 4 个（返回 `max`） |
 | `session_already_closed` | 409 | 重复关闭同一场次 |
 | `session_name_too_long` | 400 | 场次名超过 24 字（返回 `maxLen`） |
-| `invalid_seat_count` | 400 | 参与人数不是 1–64 的整数（返回 `min` / `max`） |
-| `seat_count_below_occupied` | 409 | 缩容低于已占用的最大席位号（返回 `maxOccupied` / `occupied` / `seatCount`） |
 | `seat_required` | 400 / 403 | `/api/join` 第一次加入未带 `seatNo`（400）；`/api/scan` 的设备还没选席位（403） |
-| `seat_invalid` | 400 | 席位号格式不合法（非 1–64 的整数） |
+| `seat_invalid` | 400 | 席位号不在固定清单内（合法值仅 1、2、3、5、6、8；返回 `seats`） |
 | `seat_out_of_range` | 409 | 席位号超过该场次当前配置的 `seatCount`（返回最新 `seats`） |
 | `seat_taken` | 409 | 该席位已被另一台设备占用（返回 `seatNo` 与最新 `seats`） |
 | `device_invalid` | 400 | 设备标识缺失或不符合 `[A-Za-z0-9_-]{8,64}` |
@@ -830,7 +828,7 @@ TEST_DATABASE_URL=postgres://... npm test # 复用已有库，不碰 Docker
 - **玩家绑定是「防误换」而非强身份认证。** 令牌绑定场次、不可跨场，但任何人拿到这台设备即可沿用其绑定继续玩（与扫码身份同一台设备的既有模型一致）；令牌 12 小时过期，口令本身从不落地，所以清掉 localStorage 只会退回选择界面，仍需口令才能重新进场。
 - **令牌走查询参数。** SSE（EventSource）无法自定义请求头，所以员工 token 与玩家绑定令牌都以 `?token=` / `?ut=` 传递，会进访问日志。反向代理层建议关闭查询串记录，或改走 Cookie。令牌都不含口令，泄露影响是「可读该场次状态」，不能改口令、不能跨场。
 - **规则改动不会立刻生效，这是设计而非缺陷。** 保存奖品/特殊数字只产生新版本，正在进行的轮次继续用它绑定那一版；之后新建的场次、或同一场次新开的轮次（reset）才用新规则（详见 6.10）。需要立刻切换就关场重建，或开新一轮。
-- **人数上限 = 席位总数（默认 6，可配 1–64，席位号清单与上下界均由 `lib/seats.js` 定义）。** 由 `/api/join` 强制：不在本场席位清单内的号无法加入，同一席位只能被一台设备占用。人数越多，每次状态变更的写放大与全量广播开销越大，延迟随人数线性上升。同时进行的场次上限为 4（`MAX_SESSIONS`），超出会被拒。
+- **人数上限 = 席位总数，固定 6（席位号 1/2/3/5/6/8，由 `lib/seats.js` 定义）。** 由 `/api/join` 强制：不在清单内的号无法加入，同一席位只能被一台设备占用。6 人是硬上限，扩不了；同时进行的场次上限为 4（`MAX_SESSIONS`），超出会被拒。
 - **支持多实例（水平扩容）。** 会话、员工登录态、限频全部在 Postgres，跨实例变更走 `LISTEN/NOTIFY`，写入用 `session_state.version` 乐观锁 + 全局 advisory lock 串行化（详见 9.5）。仍有的边界：`LISTEN` 不能走事务级连接池；SSE 连接是每实例各自的（不需要粘性会话）；进程内读缓存 TTL 5 秒，通知全丢时最坏有 5 秒延迟；同时进行的场次上限 4 是**全集群**口径。
 - **员工会话重启不再丢失（行为变化）。** 会话落在 `staff_session`，有效期 12 小时；这是多实例的硬要求（A 签发的 token 必须能被 B 认）。要立刻下线某人：在管理界面**停用该账号或重置密码**，会立即删掉它所有会话行（不会等 12 小时）。登录会话的鉴权以账号表当前状态为准，所以降级角色同样立即生效。
 - 托管库强制 TLS 时，在 `DATABASE_URL` 里加 `sslmode`（TLS 只有一个入口，没有拆开写法的分支）。

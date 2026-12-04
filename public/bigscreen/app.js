@@ -127,10 +127,8 @@
   var DEFAULT_SEAT_NOS = (function () {
     var cfg = window.SEAT_CONFIG || {};
     if (cfg.nos && cfg.nos.length) return cfg.nos.slice();
-    var n = Number(cfg.defaultCount) || 6;
-    var out = [];
-    for (var i = 1; i <= n; i++) out.push(i);
-    return out;
+    // 脚本没加载时的兜底：席位已固定为这六个（与 lib/seats.js 的 SEAT_NOS 一致）
+    return [1, 2, 3, 5, 6, 8];
   })();
 
   /* ---------- 弧下提示 ----------

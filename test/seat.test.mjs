@@ -2,13 +2,13 @@
  * 席位（seat）配置与加入流程。
  *
  * 钉死的契约：
- *   1. 场次可配置参与人数 = 席位总数；创建时按席位号清单（默认 1/2/3/5/6/8）物化前 N 项，
- *      扩缩容只增删空席位；
- *   2. 设备第一次加入必须选中一个具体席位，绑定跟场次走；
- *   3. 同一席位不能被两台设备占用（并发抢座只有一个成功），越界 / 未选座有明确错误码；
+ *   1. **席位固定为 1、2、3、5、6、8 六席**：新建场次一律物化这六行；
+ *      请求里带 seats 一律忽略，不会得到别的席位数；`/api/session-seats` 已删除（404）；
+ *   2. 设备第一次加入必须选中一个具体席位，绑定跟场次走；不在清单内的号
+ *      （4、7 两个门店不存在的位，以及 0 / 负数 / 超界号）一律 seat_invalid；
+ *   3. 同一席位不能被两台设备占用（并发抢座只有一个成功）；
  *   4. 扫码登记必须发生在已选席位的设备上，玩家记录带 seatNo；一个会员一轮只能占一个席位；
- *   5. 换轮次（reset）保留设备绑定、只清本轮会员，玩家不需要重新选座，扫码自动落回原席位；
- *   6. 缩容不能删掉有人坐的席位（人数上限与已占用席位始终自洽）。
+ *   5. 换轮次（reset）保留设备绑定、只清本轮会员，玩家不需要重新选座，扫码自动落回原席位。
  */
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
@@ -17,14 +17,17 @@ import {
   joinSeat, newDeviceId, memberRef, startRound, ADMIN_PASSWORD, PLAYER_PASSWORD
 } from './helpers.mjs';
 
+/** 固定席位号。与 lib/seats.js 的 SEAT_NOS 一致——这是刻意写死的断言基线，改席位必须改这里。 */
+const FIXED_SEATS = [1, 2, 3, 5, 6, 8];
+
 let server;
 let api;
 let token;
 let mainSid;
 let mainUt;
 
-async function createSession(seats) {
-  const r = await api.post('/api/session-create', { token, name: '席位测试', seats });
+async function createSession(name = '席位测试') {
+  const r = await api.post('/api/session-create', { token, name });
   assert.equal(r.status, 200, '新建场次：' + JSON.stringify(r.body));
   const sid = r.body.sid;
   const u = await unlock(api, sid, PLAYER_PASSWORD);
@@ -68,38 +71,47 @@ after(async () => {
   if (server) await server.stop();
 });
 
-test('场次创建即按配置物化席位，非法人数被拒', async () => {
+test('席位固定为 1/2/3/5/6/8：新建场次一律六席，带 seats 参数也被忽略', async () => {
   const list = await api.get('/api/sessions?token=' + encodeURIComponent(token));
   const main = list.body.sessions.find((s) => s.id === mainSid);
-  assert.equal(main.seatCount, 6, '默认容纳 6 人');
+  assert.equal(main.seatCount, 6, '默认场次固定 6 席');
   assert.equal(main.seatOccupied, 0);
 
   const s = await seatsOf(mainSid, mainUt);
   assert.equal(s.body.ok, true);
   assert.equal(s.body.seatCount, 6);
   assert.equal(s.body.seats.length, 6);
-  assert.deepEqual(s.body.seats.map((x) => x.no), [1, 2, 3, 5, 6, 8], '席位号按清单排，不连续');
+  assert.deepEqual(s.body.seats.map((x) => x.no), FIXED_SEATS, '席位号固定且不连续');
   assert.equal(s.body.seats.every((x) => !x.occupied), true);
 
-  for (const bad of [0, -1, 65, 3.5, 'x', true]) {
-    const r = await api.post('/api/session-create', { token, name: '非法席位', seats: bad });
-    assert.equal(r.status, 400, '非法人数应拒绝：' + JSON.stringify(bad));
-    assert.equal(r.body.code, 'invalid_seat_count');
+  // 带任意 seats 都会被忽略：不报错、不生效，仍然是六席
+  for (const ignored of [3, 1, 12, 'x', 0, 99, null]) {
+    const r = await api.post('/api/session-create', { token, name: '忽略人数', seats: ignored });
+    assert.equal(r.status, 200, 'seats 参数应被忽略而不是报错：' + JSON.stringify(ignored));
+    assert.equal(r.body.session.seatCount, 6, '固定 6 席，实际：' + r.body.session.seatCount);
+    const u = await unlock(api, r.body.sid, PLAYER_PASSWORD);
+    const own = await seatsOf(r.body.sid, u.body.ut);
+    assert.deepEqual(own.body.seats.map((x) => x.no), FIXED_SEATS);
+    await closeSession(r.body.sid);
   }
-
-  const created = await createSession(3);
-  const own = await seatsOf(created.sid, created.ut);
-  assert.equal(own.body.seatCount, 3);
-  assert.equal(own.body.seats.length, 3);
-  await closeSession(created.sid);
 });
 
-test('加入必须选具体席位；占用、越界、重复加入都有确定结果', async () => {
-  const { sid, ut } = await createSession(3);
+test('/api/session-seats 已删除：改人数入口不存在', async () => {
+  for (const seats of [1, 3, 6, 12]) {
+    const r = await api.post('/api/session-seats', { token, sid: mainSid, seats });
+    assert.equal(r.status, 404, '改人数接口应已删除，实际 ' + r.status);
+  }
+  // 接口删了，场次席位数不受影响
+  const after = await seatsOf(mainSid, mainUt);
+  assert.equal(after.body.seatCount, 6);
+  assert.deepEqual(after.body.seats.map((x) => x.no), FIXED_SEATS);
+});
+
+test('加入必须选具体席位；占用、非法号都有确定结果', async () => {
+  const { sid, ut } = await createSession();
 
   const a = newDeviceId();
   const b = newDeviceId();
-  const c = newDeviceId();
 
   const noSeat = await joinSeat(api, sid, ut, undefined, a);
   assert.equal(noSeat.status, 400, '第一次加入不选座应被拒');
@@ -120,63 +132,50 @@ test('加入必须选具体席位；占用、越界、重复加入都有确定�
   assert.equal(again.body.seatNo, 1, '沿用已绑定席位，不因传了别的号而换座');
   assert.equal(again.body.reused, true);
 
-  const junk = await joinSeat(api, sid, ut, 'x', newDeviceId());
-  assert.equal(junk.status, 400, '未绑定的设备传非法席位号应拒绝');
-  assert.equal(junk.body.code, 'seat_invalid');
-
-  const boundJunk = await joinSeat(api, sid, ut, 'x', a);
-  assert.equal(boundJunk.status, 200, '已绑定设备即使传了非法号也只沿用原席位');
-  assert.equal(boundJunk.body.seatNo, 1);
-
-  const out = await joinSeat(api, sid, ut, 4, c);
-  assert.equal(out.status, 409);
-  assert.equal(out.body.code, 'seat_out_of_range');
-  assert.equal(out.body.seatCount, 3);
+  // 不在清单里的号：4、7 两个门店不存在的位，以及 0 / 负数 / 超界
+  for (const bad of ['x', 4, 7, 0, -1, 50]) {
+    const r = await joinSeat(api, sid, ut, bad, newDeviceId());
+    assert.equal(r.status, 400, '清单外的席位号应被拒：' + JSON.stringify(bad));
+    assert.equal(r.body.code, 'seat_invalid', '实际：' + r.body.code);
+  }
 
   const seats = await seatsOf(sid, ut, a);
   assert.equal(seats.body.mySeat, 1, '带 deviceId 能查到本机席位');
   assert.equal(seats.body.occupied, 1);
-  assert.deepEqual(seats.body.seats.map((x) => x.occupied), [true, false, false]);
+  assert.deepEqual(seats.body.seats.map((x) => x.no), FIXED_SEATS);
 
-  // 缩容：不能低于已占用席位的最大号；缩到有人坐的号是允许的（那个席位保留）
-  assert.equal((await joinSeat(api, sid, ut, 2, b)).status, 200);
-  const shrink = await api.post('/api/session-seats', { token, sid, seats: 1 });
-  assert.equal(shrink.status, 409);
-  assert.equal(shrink.body.code, 'seat_count_below_occupied');
-  assert.equal(shrink.body.maxOccupied, 2);
+  await closeSession(sid);
+});
 
-  const shrinkOk = await api.post('/api/session-seats', { token, sid, seats: 2 });
-  assert.equal(shrinkOk.status, 200, '缩到 2 号有人，2 号必须保留');
-  assert.equal(shrinkOk.body.seatCount, 2);
-  assert.equal(shrinkOk.body.seats.length, 2);
-  assert.equal(shrinkOk.body.occupied, 2);
+test('六个席位可全部坐满，第七台设备无处可去', async () => {
+  const { sid, ut } = await createSession();
+  const devices = FIXED_SEATS.map(() => newDeviceId());
 
-  const grow = await api.post('/api/session-seats', { token, sid, seats: 5 });
-  assert.equal(grow.status, 200, JSON.stringify(grow.body));
-  assert.equal(grow.body.seatCount, 5);
-  assert.equal(grow.body.seats.length, 5);
-  assert.equal(grow.body.occupied, 2);
+  for (let i = 0; i < FIXED_SEATS.length; i++) {
+    const r = await joinSeat(api, sid, ut, FIXED_SEATS[i], devices[i]);
+    assert.equal(r.status, 200, '席位 ' + FIXED_SEATS[i] + ' 应可加入：' + JSON.stringify(r.body));
+    assert.equal(r.body.seatNo, FIXED_SEATS[i]);
+  }
 
-  const newSeat = await joinSeat(api, sid, ut, 5, c);
-  assert.equal(newSeat.status, 200, '扩容后的新席位可加入');
-  assert.equal(newSeat.body.seatNo, 5);
+  const s = await seatsOf(sid, ut);
+  assert.equal(s.body.occupied, 6, '六席全部占满');
+  assert.equal(s.body.seats.every((x) => x.occupied), true);
 
-  const below = await api.post('/api/session-seats', { token, sid, seats: 3 });
-  assert.equal(below.status, 409, '5 号有人，缩到 3（清单不含 5）必须被拒');
-  assert.equal(below.body.code, 'seat_count_below_occupied');
-  assert.equal(below.body.maxOccupied, 5);
-
-  const ok = await api.post('/api/session-seats', { token, sid, seats: 4 });
-  assert.equal(ok.status, 200, '缩到仍包含 5 号的容量是允许的');
-  assert.equal(ok.body.seatCount, 4);
-  assert.equal(ok.body.seats.length, 4);
-  assert.deepEqual(ok.body.seats.map((x) => x.no), [1, 2, 3, 5]);
+  // 换第 7 台设备：清单里每个号都被占，4 号位则根本不存在
+  for (const no of FIXED_SEATS) {
+    const r = await joinSeat(api, sid, ut, no, newDeviceId());
+    assert.equal(r.status, 409);
+    assert.equal(r.body.code, 'seat_taken');
+  }
+  const ghost = await joinSeat(api, sid, ut, 4, newDeviceId());
+  assert.equal(ghost.status, 400, '4 号位不存在');
+  assert.equal(ghost.body.code, 'seat_invalid');
 
   await closeSession(sid);
 });
 
 test('扫码必须在已选席位的设备上；会员与席位一一对应', async () => {
-  const { sid, ut } = await createSession(4);
+  const { sid, ut } = await createSession();
   assert.equal((await startRound(api, token, sid)).body.ok, true);
 
   const d1 = newDeviceId();
@@ -225,14 +224,14 @@ test('扫码必须在已选席位的设备上；会员与席位一一对应', as
     + '&ut=' + encodeURIComponent(ut));
   const bySeat = st.body.players.map((p) => [p.seatNo, p.id]);
   assert.deepEqual(bySeat, [[3, memberRef('M2')]], '状态里带出席位号（M1 已离开不出现）');
-  assert.equal(st.body.seatCount, 4);
+  assert.equal(st.body.seatCount, 6);
   assert.equal(st.body.seats.filter((x) => x.occupied).length, 2);
 
   await closeSession(sid);
 });
 
 test('换轮次保留已绑定席位，只清本轮会员', async () => {
-  const { sid, ut } = await createSession(2);
+  const { sid, ut } = await createSession();
   assert.equal((await startRound(api, token, sid)).body.ok, true);
   const d1 = newDeviceId();
   const d2 = newDeviceId();
@@ -263,10 +262,11 @@ test('换轮次保留已绑定席位，只清本轮会员', async () => {
   assert.equal(preState.body.me.bet, null, '开局前没有下注窗口');
   assert.equal((await startRound(api, token, sid)).body.ok, true);
 
-  let seats = await seatsOf(sid, ut, d1);
+  const seats = await seatsOf(sid, ut, d1);
   assert.equal(seats.body.mySeat, 1, 'reset 后设备仍绑定原席位');
-  assert.deepEqual(seats.body.seats.map((x) => x.occupied), [true, true]);
-  assert.equal(seats.body.seatCount, 2, '席位配置不受 reset 影响');
+  assert.equal(seats.body.seatCount, 6, '席位数固定，不受 reset 影响');
+  assert.deepEqual(seats.body.seats.map((x) => x.no), FIXED_SEATS);
+  assert.equal(seats.body.seats.filter((x) => x.occupied).length, 2);
 
   // 不带 seatNo 重新加入：服务端按 deviceId 找回原席位，不需要重新选
   const rejoin = await joinSeat(api, sid, ut, undefined, d1);
@@ -292,7 +292,7 @@ test('换轮次保留已绑定席位，只清本轮会员', async () => {
 });
 
 test('并发抢同一席位只有一个设备成功', async () => {
-  const { sid, ut } = await createSession(1);
+  const { sid, ut } = await createSession();
   const devices = Array.from({ length: 5 }, () => newDeviceId());
 
   const results = await Promise.all(devices.map((d) => joinSeat(api, sid, ut, 1, d)));

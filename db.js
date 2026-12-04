@@ -57,8 +57,8 @@
 const { Pool } = require('pg');
 const crypto = require('crypto');
 const memberId = require('./lib/member-id');
-// 席位数默认值 / 上下界只有一处定义，本层所有兜底与 clamp 都引用它
-const { DEFAULT_SEAT_COUNT, clampSeatCount, seatNosFor } = require('./lib/seats');
+// 席位固定为 6 个（1、2、3、5、6、8），不再有「默认值 / 上下界」—— 只有 SEAT_COUNT 一个值
+const { SEAT_COUNT, seatNos } = require('./lib/seats');
 
 const LOCAL_DEFAULT_URL = 'postgres://postgres:postgres@localhost:5432/oddeven';
 
@@ -358,7 +358,7 @@ async function initDbUnlocked(p) {
       name       TEXT NOT NULL,             -- 场次名称（工作人员可命名）
       status     TEXT NOT NULL DEFAULT 'open', -- open | closed
       seq        INTEGER NOT NULL DEFAULT 1,   -- 显示顺序
-      seat_count INTEGER NOT NULL DEFAULT ${DEFAULT_SEAT_COUNT},  -- 本场容纳人数（= 席位总数，可运行时调整；默认值见 lib/seats.js）
+      seat_count INTEGER NOT NULL DEFAULT ${SEAT_COUNT},  -- 固定为 6（席位总数不可调；定义见 lib/seats.js）
       created_at BIGINT NOT NULL,           -- 创建时间戳（毫秒）
       closed_at  BIGINT                     -- 关闭时间戳（毫秒，null 表示未关闭）
     );
@@ -589,7 +589,8 @@ async function initDbUnlocked(p) {
 
 /** 快照行 → 场次对象（与改造前内存里的结构完全一致，前端/SSE 负载不用改）。 */
 function rowToSession(r) {
-  const seatCount = clampSeatCount(r.seat_count);
+  // 席位固定：无论库里存的是什么（历史场次可能是别的值），一律按 SEAT_COUNT 处理
+  const seatCount = SEAT_COUNT;
   const s = {
     id: r.session_id,
     name: r.name,
@@ -617,7 +618,7 @@ function rowToSession(r) {
   // 席位先按 seat_count 对应的编号清单铺满，再用库里的行覆盖：
   // 老场次（席位化之前建的、或编号还是连续 1…N 的）没有对应行时也必须能正常读出「N 个空席位」，
   // 否则第一次 join 会因为快照里没有 seat 而误判越界。
-  for (const no of seatNosFor(seatCount)) {
+  for (const no of seatNos()) {
     s.seats[no] = { no, deviceId: '', memberId: '', memberEnc: null, boundAt: null };
   }
   for (const row of r.seats || []) {
@@ -746,7 +747,7 @@ async function listSessionSummaries() {
     name: x.name,
     status: x.status,
     seq: Number(x.seq),
-    seatCount: clampSeatCount(x.seat_count),
+    seatCount: SEAT_COUNT,
     seatOccupied: Number(x.seat_occupied || 0),
     createdAt: Number(x.created_at),
     closedAt: x.closed_at != null ? Number(x.closed_at) : null,
@@ -947,7 +948,7 @@ async function commitSnapshot(sessionId, expectedVersion, session) {
          name=EXCLUDED.name, status=EXCLUDED.status, seq=EXCLUDED.seq,
          seat_count=EXCLUDED.seat_count, closed_at=EXCLUDED.closed_at`,
       [session.id, session.name, session.status, session.seq,
-        clampSeatCount(session.seatCount), session.createdAt, session.closedAt]
+        SEAT_COUNT, session.createdAt, session.closedAt]
     );
 
     await client.query(
@@ -1094,11 +1095,11 @@ async function commitSnapshot(sessionId, expectedVersion, session) {
  *
  * 返回 { ok:true, session } / { ok:false, code:'session_limit', open } / { ok:false, error }
  */
-async function createSessionRow({ id, name, maxOpen, seatCount = DEFAULT_SEAT_COUNT }) {
+async function createSessionRow({ id, name, maxOpen }) {
   const p = getPool();
   const client = await p.connect();
   const now = Date.now();
-  const seats = clampSeatCount(seatCount);
+  const seats = SEAT_COUNT;
   try {
     await client.query('BEGIN');
     await client.query('SELECT pg_advisory_xact_lock($1)', [SESSION_CREATE_LOCK]);
@@ -1128,12 +1129,12 @@ async function createSessionRow({ id, name, maxOpen, seatCount = DEFAULT_SEAT_CO
        VALUES ($1, 1, NULL, NULL, (SELECT max(version) FROM rule_version))`,
       [id]
     );
-    // 席位物化：按席位号清单取前 seats 项一次建齐，之后占用校验只改行、不改结构
+    // 席位物化：固定六个席位一次建齐（1、2、3、5、6、8），之后占用校验只改行、不改结构
     await client.query(
       `INSERT INTO session_seat (session_id, seat_no)
        SELECT $1, u FROM unnest($2::int[]) AS u
        ON CONFLICT (session_id, seat_no) DO NOTHING`,
-      [id, seatNosFor(seats)]
+      [id, seatNos()]
     );
 
     await client.query('COMMIT');

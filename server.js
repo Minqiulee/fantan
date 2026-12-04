@@ -70,7 +70,7 @@ const UNLOCK_LOCK_MS = 30 * 1000;        // 超限后锁定时长
  *   - 默认值与上下界只在 lib/seats.js 定义一次：db 层兜底、前端弹窗预填
  *     （见 /shared/seat-config.js）都引用同一份，避免默认值漂移 */
 const {
-  DEFAULT_SEAT_COUNT, MIN_SEAT_COUNT, MAX_SEAT_COUNT, parseSeatCount, seatNosFor
+  SEAT_NOS, SEAT_COUNT, seatNos
 } = require('./lib/seats');
 const SEAT_DEVICE_RE = /^[A-Za-z0-9_-]{8,64}$/; // 设备标识：浏览器本地随机串
 
@@ -1339,9 +1339,14 @@ function normalizeDeviceId(raw) {
   return SEAT_DEVICE_RE.test(v) ? v : '';
 }
 
-/** 解析席位号：只接受 1…MAX_SEAT_COUNT 的整数（字符串数字也接受）。 */
+/** 解析席位号：必须恰好是 SEAT_NOS 里的某个编号（1、2、3、5、6、8），字符串数字也接受。
+ *  注意：这里校验的是「单个席位号」，不是「席位数」。六席固定后席位数只剩 6 一个合法值，
+ *  若误用席位数校验，除 6 以外的所有合法席位（1、2、3、5、8）都会被判成非法。 */
 function parseSeatNo(v) {
-  return parseSeatCount(v);
+  if (v === null || v === undefined || typeof v === 'boolean') return null;
+  if (typeof v === 'string' && v.trim() === '') return null;
+  const n = Number(v);
+  return SEAT_NOS.includes(n) ? n : null;
 }
 
 /** 设备在当前场次已占的席位；没有返回 null。设备与席位是一对一。 */
@@ -2153,18 +2158,9 @@ async function handleApi(req, res, url) {
     if (name === false) {
       return json(res, 400, { ok: false, code: 'session_name_too_long', maxLen: MAX_SESSION_NAME });
     }
-    // 参与人数（= 席位总数）：不传按默认 12；传了就必须是 1…64 的整数，不做静默回退
-    let seatCount = DEFAULT_SEAT_COUNT;
-    if (body.seats !== undefined && body.seats !== null && body.seats !== '') {
-      const parsed = parseSeatNo(body.seats);
-      if (parsed === null) {
-        return json(res, 400, {
-          ok: false, code: 'invalid_seat_count',
-          min: MIN_SEAT_COUNT, max: MAX_SEAT_COUNT
-        });
-      }
-      seatCount = parsed;
-    }
+    // 席位固定为 1、2、3、5、6、8 六席（lib/seats.js）。请求里带 seats 一律忽略，
+    // 不报错也不生效 —— 前端已无此入口，保留宽容是为了老客户端不白屏。
+    const seatCount = SEAT_COUNT;
 
     const created = await store.create({
       id: newSessionId(),
@@ -2197,85 +2193,10 @@ async function handleApi(req, res, url) {
     });
   }
 
-  /* 调整场次参与人数（席位配置）。员工 / 管理员都可用。
-   * 规则（与加入、占用校验共用同一把版本锁，因此不存在「校验通过但写进去超卖」）：
-   *   - 新人数必须是 1…MAX_SEAT_COUNT 的整数
-   *   - 席位号取自 lib/seats.js 的清单前 N 项（非连续，如 1/2/3/5/6/8）
-   *   - 有人坐的席位不能凭空消失：占用席位的号必须仍在目标清单内（要缩容先让人离开）
-   *   - 扩容补空席位；缩容只删空席位，已绑定设备的席位号保持稳定、不重排
-   *   - 已登记玩家的 seatNo 不受影响（上面的占用校验已经覆盖了所有有人的席位） */
-  if (req.method === 'POST' && url.pathname === '/api/session-seats') {
-    const body = await readBody(req);
-    if (!body) return json(res, 400, { ok: false, code: 'bad_request' });
-    const staff = await getStaffSession(body.token);
-    if (!staff) return json(res, 401, { ok: false, code: 'unauthorized' });
-
-    const sidSeat = String(body.sid || '') || staff.sessionId;
-    const next = parseSeatNo(body.seats);
-    if (next === null) {
-      return json(res, 400, {
-        ok: false, code: 'invalid_seat_count',
-        min: MIN_SEAT_COUNT, max: MAX_SEAT_COUNT
-      });
-    }
-    const current = await store.load(sidSeat, { fresh: true });
-    if (!current) return json(res, 404, { ok: false, code: 'session_not_found' });
-    if (current.status !== 'open') return json(res, 409, { ok: false, code: 'session_closed' });
-
-    const out = await store.mutate(sidSeat, (s) => {
-      if (s.status !== 'open') {
-        return { abort: { status: 409, body: { ok: false, code: 'session_closed' } } };
-      }
-      const maxUsed = maxOccupiedSeatNo(s);
-      // 目标席位号 = 清单前 next 项。缩容/扩容都按这份清单对齐，
-      // 不能再用「号 > next 就删」——席位号不连续，5 号可能在 4 号之前就不存在
-      const target = seatNosFor(next);
-      const targetSet = new Set(target);
-      const droppedOccupied = Object.values(s.seats)
-        .filter((seat) => seat.deviceId && !targetSet.has(seat.no))
-        .map((seat) => seat.no);
-      if (droppedOccupied.length) {
-        return {
-          abort: {
-            status: 409,
-            body: {
-              ok: false, code: 'seat_count_below_occupied',
-              maxOccupied: maxUsed, occupied: occupiedSeatCount(s), seatCount: next
-            }
-          }
-        };
-      }
-      // 缩容：删掉目标清单之外的空席位；扩容：把缺的席位补成空席位
-      for (const key of Object.keys(s.seats)) {
-        if (!targetSet.has(Number(key))) delete s.seats[key];
-      }
-      for (const no of target) {
-        if (!s.seats[no]) {
-          s.seats[no] = { no, deviceId: '', memberId: '', memberEnc: null, boundAt: null };
-        }
-      }
-      s.seatCount = next;
-      return { result: { seatCount: next, occupied: occupiedSeatCount(s) } };
-    });
-
-    if (out.notFound) return json(res, 404, { ok: false, code: 'session_not_found' });
-    if (out.aborted) return json(res, out.aborted.status, out.aborted.body);
-    if (out.conflict) return json(res, 409, { ok: false, code: 'write_conflict' });
-    if (out.failed) return json(res, 500, { ok: false, code: 'write_failed' });
-
-    await audit(req, staff, 'session_seats', {
-      sid: sidSeat, target: current.name,
-      detail: { from: current.seatCount, to: next, occupied: out.result.occupied }
-    });
-    return json(res, 200, {
-      ok: true,
-      sid: sidSeat,
-      seatCount: out.result.seatCount,
-      occupied: out.result.occupied,
-      seats: seatList(out.session),
-      sessions: staffSessionList(await store.list())
-    });
-  }
+  /* 调整场次参与人数（席位配置）—— 已移除。
+   * 席位固定为 1、2、3、5、6、8（见 lib/seats.js），人数不可调，
+   * 所以 /api/session-seats 不再存在；调用会落到文件末尾的 404 分支。
+   * 需要恢复时参照 git 历史找回本段，并同步恢复 MIN/MAX_SEAT_COUNT 与 seatNosFor。 */
 
   /* 切换场次（员工端）：只改该 token 的归属绑定，不影响其他员工 */
   if (req.method === 'POST' && url.pathname === '/api/session-select') {
@@ -2451,7 +2372,7 @@ async function handleApi(req, res, url) {
         return {
           abort: {
             status: 400,
-            body: { ok: false, code: 'seat_invalid', min: MIN_SEAT_COUNT, max: MAX_SEAT_COUNT }
+            body: { ok: false, code: 'seat_invalid', seats: SEAT_NOS }
           }
         };
       }
@@ -3709,16 +3630,14 @@ const PAGE_ENTRY = {
  * 前端席位配置：浏览器里跑的是原生脚本，拿不到 lib/seats.js（CommonJS），
  * 所以把常量生成一小段 JS 下发，而不是在 public/ 下再抄一份数字——
  * 抄一份就等于又埋了一个「改一处忘一处」的漂移点。
- * 页面里用 window.SEAT_CONFIG.defaultCount / min / max / nos。
- * nos 是默认号段（默认席位数的席位号清单，现场号位不连续时 1…N 是错的）：
+ * 页面里用 window.SEAT_CONFIG.nos（固定号段 1、2、3、5、6、8）。
  * 大屏在没有进行中场次时要按这个号段铺一副空桌面。
+ * 注意：不再下发 min / max / defaultCount —— 席位数已固定，前端没有可配区间。
  */
 function serveSeatConfig(res) {
   const body = 'window.SEAT_CONFIG = ' + JSON.stringify({
-    defaultCount: DEFAULT_SEAT_COUNT,
-    min: MIN_SEAT_COUNT,
-    max: MAX_SEAT_COUNT,
-    nos: seatNosFor(DEFAULT_SEAT_COUNT)
+    count: SEAT_COUNT,
+    nos: seatNos()
   }) + ';\n';
   res.writeHead(200, {
     'Content-Type': MIME['.js'],
@@ -3824,7 +3743,7 @@ async function bootstrapSessions() {
       id: FIRST_SESSION_ID,
       name: '第 1 场',
       maxOpen: MAX_SESSIONS,
-      seatCount: DEFAULT_SEAT_COUNT,
+      seatCount: SEAT_COUNT,
       makeId: () => FIRST_SESSION_ID
     });
     if (created.ok) console.log('[session] 初始化默认场次:', FIRST_SESSION_ID, created.session && created.session.name);
