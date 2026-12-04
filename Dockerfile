@@ -9,7 +9,8 @@ LABEL fly_launch_runtime="Node.js"
 # Node.js app lives here
 WORKDIR /app
 
-# Set production environment
+# 静态资源版本号（页面里 css/js 的 ?v=）直接取 package.json 的 version，
+# 随 COPY 一起进镜像，不需要构建参数注入。
 ENV NODE_ENV="production"
 
 

@@ -8,6 +8,7 @@
     "start:local": "node --env-file=.env server.js",
     "test": "node test/run.mjs",
     "test:scan": "node test/run.mjs --only=scan-login",
+    "deploy": "fly deploy",
     "member-keygen": "node scripts/member-keygen.mjs"
   },
   "dependencies": {

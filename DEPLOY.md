@@ -118,8 +118,18 @@ TLS 判定规则（`db.js` 的 `sslOption()`）：
 ### 2. 部署应用
 
 ```bash
-fly deploy
+npm run deploy
+# 等价于：fly deploy
 ```
+
+静态资源版本号 = `package.json` 的 `version`（`server.js` 的 `resolveAppVersion()` 读取），
+是唯一权威来源：不读 Git 提交号、也不接受环境变量覆盖。`package.json` 随代码一起进镜像，
+所以本地、镜像、CI 拿到的值一致；读不到时兜底 `dev`。
+
+**发版要改 `package.json` 的 `version`**——只提交代码而不改版本号，页面里 css/js 的 `?v=`
+不会变，浏览器可能继续用旧脚本（玩家端是长驻页面，最容易踩）。
+
+页面里统一写 `?v=<%= v %>`，由 `serveStatic` 在响应 HTML 时替换成上述版本；启动日志会打印当前值。
 
 ### 3. 验证
 
@@ -129,6 +139,7 @@ fly logs
 ```
 
 正常启动日志应包含：
+- `静态资源版本: <package.json 的 version>（页面里 css/js 的 ?v= 取自它）`
 - `数据持久化: Postgres（连接串来自 DATABASE_URL，池上限可用 DB_POOL_MAX 覆盖）`
 - 无 `[db] 数据库初始化失败` 报错
 
@@ -162,6 +173,7 @@ docker run -d --name oddeven-pg \
 | `DATABASE_URL` | Postgres 连接串（**唯一的连接配置来源**） | 本地兜底 `postgres://postgres:postgres@localhost:5432/oddeven` |
 | `DB_POOL_MAX` | 连接池上限 | `5` |
 | `PORT` | 服务端口 | `3000` |
+| `GIT_COMMIT` | ~~静态资源版本号~~ 已废弃：版本号改为读 `package.json` 的 `version`，该变量不再被读取 | — |
 | `ADMIN_USERNAME` | 首次启动创建的管理员账号 | `admin` |
 | `ADMIN_PASSWORD` | 首次启动创建的管理员密码（**只在库里没有任何管理员时生效**） | `123456` |
 | `STAFF_SESSION_PASSWORD` | 员工切换 / 新建场次的场景口令（管理员免校验） | `7777` |

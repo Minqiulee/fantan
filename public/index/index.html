@@ -12,9 +12,9 @@
 <meta name="theme-color" content="#3d0a0d">
 <title>羊多一點 · 玩家端</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%233d0a0d'/%3E%3Crect x='9' y='9' width='6' height='6' rx='1.5' fill='%23f0c073'/%3E%3Crect x='17' y='17' width='6' height='6' rx='1.5' fill='%23f0c073'/%3E%3C/svg%3E">
-<script src="/shared/i18n.js"></script>
-<script src="/shared/vendor/html5-qrcode.min.js"></script>
-<link rel="stylesheet" href="/index/style.css">
+<script src="/shared/i18n.js?v=<%= v %>"></script>
+<script src="/shared/vendor/html5-qrcode.min.js?v=<%= v %>"></script>
+<link rel="stylesheet" href="/index/style.css?v=<%= v %>">
 </head>
 <body>
 <div class="wrap">
@@ -314,6 +314,6 @@
   <div class="rules-bar" aria-hidden="true"><i id="rulesBarFill"></i></div>
 </div>
 
-<script src="/index/app.js"></script>
+<script src="/index/app.js?v=<%= v %>"></script>
 </body>
 </html>

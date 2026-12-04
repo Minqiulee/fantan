@@ -51,6 +51,35 @@ const db = require('./db');
 const PORT = process.env.PORT || 3000;
 const PUBLIC_DIR = path.join(__dirname, 'public');
 
+/**
+ * 静态资源全局版本号 = package.json 的 version（唯一权威来源）。
+ *
+ * 页面里所有 css / js 都写成 `?v=<%= v %>`，由 renderPageTemplate 在 serveStatic
+ * 响应 HTML 之前替换成这个值。发版时改 package.json 的 version，缓存键随之改变，
+ * 浏览器就不可能拿旧脚本配新页面（玩家端是长驻页面，缓存错版本的表现是「改了没生效」，
+ * 极难排查）。
+ *
+ * 不读 Git 提交号，也不接受环境变量覆盖：镜像构建上下文里没有 .git（见 .dockerignore），
+ * 提交号只能靠构建参数注入，漏传就退化成 dev；package.json 随代码一起进镜像，
+ * 本地 / 镜像 / CI 拿到的必然是同一个值。版本串只保留 URL 安全字符，读不到兜底 dev。
+ */
+function resolveAppVersion() {
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8'));
+    const version = String(pkg.version || '').trim().replace(/[^A-Za-z0-9._-]/g, '');
+    if (version) return version;
+  } catch (e) { /* package.json 缺失或非法 JSON：走兜底 */ }
+  return 'dev';
+}
+
+const APP_VERSION = resolveAppVersion();
+
+/** HTML 模板里唯一支持的语法：`<%= v %>` → 资源版本号。
+ *  故意不引模板引擎——只有这一个变量，多一个依赖就多一个部署时的坑。 */
+function renderPageTemplate(html) {
+  return String(html).replace(/<%=\s*v\s*%>/g, APP_VERSION);
+}
+
 const QR_MAX_LEN = 512;   // 二维码/原始 ID 内容长度上限
 const SESSION_TTL = 12 * 60 * 60 * 1000; // 员工端会话有效期：12 小时
 const MAX_SESSIONS = 4;                  // 单实例同时进行的场次上限
@@ -3652,10 +3681,13 @@ function serveStatic(req, res, url) {
   if (PAGE_ENTRY[rel]) rel = PAGE_ENTRY[rel];
   const file = path.normalize(path.join(PUBLIC_DIR, rel));
   if (!file.startsWith(PUBLIC_DIR)) { res.writeHead(403); return res.end('Forbidden'); }
+  const ext = path.extname(file).toLowerCase();
   fs.readFile(file, (err, buf) => {
     if (err) { res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' }); return res.end('404 Not Found'); }
+    // 页面是模板：`?v=<%= v %>` 在这里替换成当前版本号（其余静态资源原样发）
+    if (ext === '.html') buf = Buffer.from(renderPageTemplate(buf.toString('utf8')));
     res.writeHead(200, {
-      'Content-Type': MIME[path.extname(file).toLowerCase()] || 'application/octet-stream',
+      'Content-Type': MIME[ext] || 'application/octet-stream',
       'Cache-Control': 'no-store'
     });
     res.end(buf);
@@ -3891,6 +3923,7 @@ async function start() {
     }
   }).listen(PORT, '0.0.0.0', () => {
     console.log('单双竞猜已启动: http://localhost:' + PORT + '/  (玩家端，进入后选场次并扫自己的二维码)');
+    console.log('静态资源版本: ' + APP_VERSION + '（页面里 css/js 的 ?v= 取自它）');
     console.log('工作人员端入口: http://localhost:' + PORT + '/staff （账号 + 密码登录）');
     console.log('管理界面入口: http://localhost:' + PORT + '/admin （对账导出 / 员工账号 / 操作日志 / 场次管理，需管理员账号）');
     console.log('实时大屏入口: http://localhost:' + PORT + '/bigscreen （' + (BIGSCREEN_PUBLIC ? '公开访问，打开即看' : '需员工登录') + '，按场次实时展示每位玩家的当前选项）');
