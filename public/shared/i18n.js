@@ -411,7 +411,7 @@
       p_rule1: '扫描会员码完成登记，即进入本场',
       p_rule2: '先猜本轮开奖数字是「单」还是「双」',
       p_rule3: '再猜一个 1-8 的数字；两项可以只选一项，登记后 30 秒内提交，超时按已选内容自动提交',
-      p_rule4: '工作人员锁定数字后立即公布结果，命中按门店规则计分',
+      p_rule4: '锁定数字后立即公布结果，命中按规则派彩',
       p_rulesTap: '点击任意位置立即开始',
       p_rulesCountdown: '{n} 秒后自动关闭',
 
@@ -864,7 +864,7 @@
       p_rule1: '掃描會員碼完成登記，即進入本場',
       p_rule2: '先猜本輪開獎數字是「單」還是「雙」',
       p_rule3: '再猜一個 1-8 的數字；兩項可以只選一項，登記後 30 秒內提交，逾時按已選內容自動提交',
-      p_rule4: '工作人員鎖定數字後立即公佈結果，命中按門店規則計分',
+      p_rule4: '鎖定數字後立即公佈結果，命中按規則派彩',
       p_rulesTap: '點擊任意位置立即開始',
       p_rulesCountdown: '{n} 秒後自動關閉',
 
@@ -1337,7 +1337,7 @@
       p_rule1: 'Scan your member code to register for this session',
       p_rule2: 'Guess whether the winning number is Odd or Even',
       p_rule3: 'Then pick a number from 1-8 — either guess can be made alone; submit within 30s of registering, or your current pick is auto-submitted',
-      p_rule4: 'Results show as soon as staff lock the number; hits earn points per store rules',
+      p_rule4: 'Results will appear once staff lock in the winning number. Claim your prize according to the rules.',
       p_rulesTap: 'Tap anywhere to start now',
       p_rulesCountdown: 'Closes in {n}s',
 
