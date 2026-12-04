@@ -356,6 +356,7 @@
       p_autoSubmitted: '倒计时结束，已自动提交你的选择',
       p_notSelected: '未选',
       p_selAny: '请至少选择单双或数字中的一项',
+      p_selBothHint: '请同时选择单双与数字后提交',
 
       p_waitTitle: '已提交 · 等待工作人员开奖',
       p_waitHint: '工作人员确认前不会公布数字，请耐心等待～',
@@ -798,6 +799,7 @@
       p_autoSubmitted: '倒數結束，已自動提交你的選擇',
       p_notSelected: '未選',
       p_selAny: '請至少選擇單雙或數字中的一項',
+      p_selBothHint: '請同時選擇單雙與數字後提交',
 
       p_waitTitle: '已提交 · 等待工作人員開獎',
       p_waitHint: '工作人員確認前不會公布數字，請耐心等待～',
@@ -1260,6 +1262,7 @@
       p_autoSubmitted: 'Time is up — your pick was submitted automatically',
       p_notSelected: 'Not picked',
       p_selAny: 'Pick at least one: Odd/Even or a number',
+      p_selBothHint: 'Pick both Odd/Even and a number to submit',
 
       p_waitTitle: 'Submitted · Waiting for staff to draw',
       p_waitHint: 'The number stays hidden until staff confirms. Please wait～',

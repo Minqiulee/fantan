@@ -417,19 +417,26 @@
     if (betTimerId) { clearInterval(betTimerId); betTimerId = 0; }
   }
 
-  /** 截止后的界面态：按钮不可点 + 给出「已截止」说明。
+  /** 玩家「主动提交」的前置条件：单双与数字必须都选了。
+   *  只约束人工点按钮；倒计时到点的自动提交不受此限制（按当前已选内容照发）。 */
+  function pickComplete() { return !!selOE && selNum != null; }
+
+  /** 提交按钮的可用态：截止 + 选项不齐 都不可点，每次选择变化都要重算。
    *  必须在计时器里也调一次 —— 到点那一刻不一定会来 state（没有提交就没有落库变更），
    *  只靠 render 恢复不了按钮状态。
    *
-   *  ready 时按截止态设；不在 ready（奖品页 / 等待 / 结果）时显式放开：
+   *  ready 时按截止态 / 选项完整性设；不在 ready（奖品页 / 等待 / 结果）时显式放开：
    *  render 每帧都会调用它，不重置就会把上一轮遗留的 disabled 带进新一轮。 */
   function applyBetLockedUI() {
     var ph = phase(state);
     var closed = betExpired();
+    var incomplete = !pickComplete();
     var btn = $('predBtn');
-    if (btn) btn.disabled = ph === 'ready' ? closed : false;
+    if (btn) btn.disabled = ph === 'ready' ? (closed || incomplete) : false;
     var hint = $('predClosed');
     if (hint) hint.classList.toggle('hidden', !(ph === 'ready' && closed));
+    var need = $('predIncomplete');
+    if (need) need.classList.toggle('hidden', !(ph === 'ready' && !closed && incomplete));
   }
 
   function tickBetTimer() {
@@ -1669,6 +1676,7 @@
     Array.prototype.forEach.call(document.querySelectorAll('#numGrid button'), function (x) {
       x.classList.toggle('sel', parseInt(x.getAttribute('data-n'), 10) === selNum);
     });
+    applyBetLockedUI();   // 恢复出来的选择也要立刻反映到按钮可用态
   }
 
   /** 值真的变了才发：与「服务端已确认的值」比较，而不是与「上次发送的值」比较。
@@ -1766,6 +1774,7 @@
         x.classList.toggle('sel', x === b);
       });
       $('predErr').textContent = '';
+      applyBetLockedUI();   // 单双已选，数字也齐了才能点亮提交
       scheduleDraft();
     });
   });
@@ -1780,20 +1789,26 @@
         x.classList.toggle('sel', x === b);
       });
       $('predErr').textContent = '';
+      applyBetLockedUI();   // 数字已选，单双也齐了才能点亮提交
       scheduleDraft();
     });
   });
 
   /**
    * 提交预测（人工点按钮 / 倒计时到点自动提交共用）。
-   * 部分选择合法：oe 或 num 可以有一个是 null，提交体照原样发出去；
-   * auto=true 时用「自动提交」的提示文案，并在成功后立刻对齐状态。
+   * 自动提交（auto=true）仍允许部分选择：oe 或 num 可以有一个是 null，按当前已选内容照发；
+   * 人工提交（auto=false）要求单双与数字都选了，缺一项直接拦下（按钮本身也会是禁用的）。
    */
   function submitPrediction(oe, num, auto) {
     if (submitting || !pid || !sid) return;
     $('predErr').textContent = '';
     if (!oe && num == null) {
       if (!auto) $('predErr').textContent = t('p_selAny');
+      return;
+    }
+    if (!auto && (!oe || num == null)) {   // 人工提交：两项必须齐全，自动提交通道不受限
+      $('predErr').textContent = t('p_selBothHint');
+      applyBetLockedUI();
       return;
     }
     if (betExpired() && !auto) {           // 人工点击但已截止：自动提交通道仍可走
@@ -1819,7 +1834,7 @@
         poll();
         return;
       }
-      if (handleAuthFail(d)) { $('predBtn').disabled = betExpired(); return; }
+      if (handleAuthFail(d)) { applyBetLockedUI(); return; }
       // 换设备/超时重试：服务端已有提交 → 按成功处理，直接把状态拉齐
       if (d.code === 'already_submitted') {
         dropLocalDraft();
@@ -1836,11 +1851,11 @@
         return;
       }
       $('predErr').textContent = window.I18N.errCode(d.code, d, 'p_err_') || t('p_predSubmitFail');
-      $('predBtn').disabled = betExpired();
+      applyBetLockedUI();
     }).catch(function () {
       // 结果未知（网络断了）：保留 idemKey，重试/重连时同 key 重放，不会重复落库
       $('predErr').textContent = t('p_scanNetErr');
-      $('predBtn').disabled = betExpired();
+      applyBetLockedUI();
     }).finally(function () { submitting = false; });
   }
 
