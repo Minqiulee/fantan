@@ -250,3 +250,204 @@
   .lang-btn svg { width:18px; height:18px; flex:none; }
   .lang-btn .lang-code { font-size:13px; font-weight:600; letter-spacing:.5px; }
   .lang-btn:active { transform:scale(.96); }
+
+/* ==== 单屏整页布局 ==== */
+  html, body { height:100%; overflow:hidden; overscroll-behavior:none; }
+  body {
+    height:100dvh; min-height:0; padding:0;
+    display:block;
+    background:
+      radial-gradient(1200px 620px at 50% -18%, rgba(79,140,255,.20), transparent 62%),
+      radial-gradient(900px 520px at 88% 112%, rgba(255,212,94,.09), transparent 60%),
+      linear-gradient(165deg, var(--bg1) 0%, var(--bg2) 58%, #0c1120 100%);
+    background-attachment: fixed;
+  }
+  .wrap {
+    width:100%; max-width:1180px; height:100dvh; margin:0 auto; position:relative; display:flex; flex-direction:column;
+    padding: calc(10px + env(safe-area-inset-top)) clamp(12px,2.2vw,26px) calc(8px + env(safe-area-inset-bottom));
+    gap: clamp(6px,.9vh,12px);
+  }
+  .topbar { margin-bottom:0; }
+  .sess-btn, .lang-btn, .user-chip { padding:5px 12px; font-size:12.5px; }
+
+  /* 头部：品牌与场次在同一行，高度压到最小 */
+  header { display:flex; align-items:baseline; justify-content:space-between; gap:14px; text-align:left; margin:0; padding:0; min-width:0; }
+  header h1 { font-size:clamp(17px,1.7vw,21px); letter-spacing:1.5px; display:flex; align-items:center; gap:8px; white-space:nowrap; }
+  header h1 .tag { font-size:11.5px; padding:2px 9px; margin-left:0; letter-spacing:.5px; }
+  header .round { color:var(--muted); font-size:12.5px; margin:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  header .round .sep { opacity:.45; margin:0 6px; }
+
+  /* 场次条：并到头部，不再单独占一张卡 */
+  .session {
+    display:flex; align-items:baseline; gap:8px; flex:none; min-width:0;
+    padding:5px 12px; border-radius:10px; background:rgba(255,255,255,.045); border:1px solid rgba(255,255,255,.09);
+  }
+  .session .sb-lab { font-size:11px; color:var(--muted); letter-spacing:.5px; flex:none; }
+  .session .sb-name { font-size:13px; gap:6px; margin:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .session .sb-badge { font-size:10px; padding:1px 7px; }
+  .session .sb-meta { font-size:11.5px; margin:0; flex:none; white-space:nowrap; }
+
+  /* 主内容：单行撑满剩余高度 */
+  .main { flex:1; min-height:0; display:flex; flex-direction:column; gap:clamp(8px,1.2vh,14px); }
+  .main > .status-pill { margin:0 auto; flex:none; padding:6px 16px; font-size:13px; gap:7px; font-weight:600; }
+  .status-pill .dot { width:8px; height:8px; }
+
+  /* 概况：三段横排，数字在前 */
+  .ov { display:flex; align-items:center; flex:none; padding:clamp(8px,1.4vh,14px) clamp(10px,2vw,20px);
+    border-radius:16px; background:rgba(255,255,255,.05); border:1px solid rgba(255,255,255,.1); backdrop-filter:blur(8px); }
+  .ov .st { flex:1; display:flex; align-items:baseline; justify-content:center; gap:9px; min-width:0; }
+  .ov .st .n { font-size:clamp(20px,2.6vw,30px); font-weight:800; color:var(--gold); line-height:1.1; letter-spacing:.5px; }
+  .ov .st .t { font-size:clamp(11px,.95vw,13px); color:var(--muted); white-space:nowrap; }
+  .ov-sep { width:1px; height:22px; background:rgba(255,255,255,.12); flex:none; }
+
+  /* 本局倒计时：与概况条同宽同形，进度条吃掉剩余秒数；开场即出现，截止后转红 */
+  .rnd-timer { flex:none; padding:clamp(8px,1.2vh,12px) clamp(12px,2vw,20px) clamp(10px,1.4vh,14px);
+    border-radius:16px; background:rgba(255,255,255,.05); border:1px solid rgba(255,255,255,.1); backdrop-filter:blur(8px); }
+  .rnd-timer .rt-head { display:flex; align-items:baseline; justify-content:center; gap:8px; }
+  .rnd-timer .rt-lab { font-size:clamp(11px,.95vw,13px); color:var(--muted); letter-spacing:.5px; white-space:nowrap; }
+  .rnd-timer .rt-num { font-size:clamp(22px,2.6vw,30px); font-weight:800; color:var(--gold); line-height:1.1;
+    letter-spacing:.5px; font-variant-numeric:tabular-nums; }
+  .rnd-timer .rt-unit { font-size:clamp(11px,.95vw,13px); color:var(--muted); }
+  .rnd-timer .rt-tag { font-size:11px; font-weight:700; letter-spacing:.5px; padding:2px 8px; border-radius:999px;
+    background:rgba(248,113,113,.16); border:1px solid rgba(248,113,113,.5); color:var(--bad); }
+  .rnd-timer .rt-bar { height:4px; margin-top:8px; border-radius:999px; overflow:hidden; background:rgba(255,255,255,.1); }
+  .rnd-timer .rt-bar i { display:block; height:100%; border-radius:999px;
+    background:linear-gradient(90deg,var(--gold-deep),var(--gold)); transform-origin:left center;
+    transition:transform .2s linear, background .2s linear; }
+  .rnd-timer.urgent .rt-num { color:#ffb020; }
+  .rnd-timer.urgent .rt-bar i { background:linear-gradient(90deg,#f5a623,#ffb020); }
+  .rnd-timer.expired .rt-num { color:var(--bad); }
+  .rnd-timer.expired .rt-bar i { background:rgba(248,113,113,.75); }
+
+  /* 两栏：左玩家列表（可滚动），右操作区（按钮固定在底部） */
+  .grid { flex:1; min-height:0; display:grid; grid-template-columns:minmax(0,1.15fr) minmax(0,1fr); gap:clamp(8px,1.2vh,14px); }
+  .grid > .card { margin:0; min-height:0; padding:clamp(12px,1.8vh,20px) clamp(14px,1.8vw,22px); border-radius:18px; display:flex; flex-direction:column; overflow:hidden; }
+  .card-head { display:flex; align-items:center; gap:10px; flex:none; margin-bottom:clamp(6px,.9vh,10px); }
+  .card-head h2 { font-size:15px; margin:0; letter-spacing:.5px; }
+  .card-head .meta { margin-left:auto; font-size:12px; color:var(--muted); white-space:nowrap; }
+  .card-sep { height:1px; background:rgba(255,255,255,.09); margin:clamp(10px,1.6vh,16px) 0; flex:none; }
+
+  .card-players .plist { flex:1; min-height:0; overflow-y:auto; align-content:flex-start; gap:6px; margin:0;
+    padding-right:2px; scrollbar-width:thin; }
+  .plist .p { padding:5px 11px; font-size:13px; gap:6px; border-radius:10px; }
+  .plist .p .nm { max-width:150px; }
+  .plist .p .tag-n { font-size:10px; padding:1px 6px; }
+  .card-players .empty { padding:0; display:flex; align-items:center; justify-content:center; height:100%; }
+
+  /* 操作区 */
+  .card-act .inner { display:flex; flex-direction:column; min-height:0; }
+  .card-act .inner:first-child { flex:none; }
+  .card-act .inner:last-child { flex:1; min-height:0; justify-content:flex-end; }
+  .card-act .btn { margin-top:0; flex:none; }
+  .card-act .hint { margin-top:7px; font-size:12px; line-height:1.5; }
+  .start-state, .card-act .start-state { font-size:11.5px; padding:4px 10px; margin-left:auto; }
+  .sel-preview { margin:0 0 0 auto; font-size:12px; color:var(--muted); white-space:nowrap; }
+  .sel-preview b { font-size:19px; margin:0 2px; }
+  .numgrid { flex:none; gap:clamp(6px,.8vw,10px); }
+  .numgrid button { padding:clamp(8px,1.7vh,16px) 0; font-size:clamp(20px,2.2vw,26px); border-radius:13px; }
+  .card-act .err { margin-top:2px; min-height:0; font-size:12.5px; }
+  .card-act .err:empty { display:none; }
+  .btn { padding:clamp(11px,1.7vh,16px); font-size:16px; letter-spacing:1.5px; border-radius:13px; margin-top:clamp(8px,1.2vh,12px); }
+
+  /* 登录：单卡居中 */
+  .main > #loginCard { margin:auto; width:100%; max-width:400px; align-self:center; }
+  .lock { padding:4px 2px 0; }
+  #loginCard .card-sep { display:none; }
+
+  /* 结果视图 */
+  .card-res { width:100%; }
+  .card-res .res-body { flex:1; min-height:0; display:flex; flex-direction:column; overflow:hidden; }
+  .locked-banner { display:flex; align-items:center; justify-content:center; gap:16px; flex:none; text-align:left; margin-bottom:clamp(6px,.9vh,10px); }
+  .locked-banner .n { font-size:clamp(40px,5vw,64px); }
+  .locked-banner .lab { font-size:13px; letter-spacing:1px; line-height:1.4; }
+  .bonus-banner { margin:0 0 clamp(6px,.9vh,10px); padding:8px 12px; font-size:12.5px; flex:none; }
+  .table-wrap { flex:1; min-height:0; overflow:auto; }
+  table { font-size:13px; }
+  th, td { padding:6px 4px; }
+  .card-res #resetBtn { margin-top:clamp(8px,1.2vh,12px); flex:none; }
+
+  /* 选择场次 / 无场次 / 登录：卡片居中且内部可滚动，绝不撑出屏幕 */
+  #cardSession, #noSessionCard { margin:auto; width:100%; max-width:520px; align-self:center; max-height:100%; overflow-y:auto; }
+  .sess-opt { padding:11px 14px; font-size:15px; }
+  .sess-cancel { padding:9px; margin-top:9px; }
+  .hint { margin-top:9px; }
+  .empty-session { padding:0; }
+
+  .logout-link { flex:none; margin:0 auto; font-size:12px; padding:2px 6px; text-decoration:none; opacity:.75; }
+  .logout-link:hover { text-decoration:underline; opacity:1; }
+  .conn-lost { flex:none; padding:2px 0; }
+
+  /* 窄屏 / 竖屏：上下堆叠，玩家列表吸收剩余高度并内部滚动 */
+  @media (max-width: 860px), (max-aspect-ratio: 3/4) {
+    header { flex-wrap:wrap; align-items:center; gap:6px 10px; }
+    .session { width:auto; max-width:100%; }
+    .grid { grid-template-columns:1fr; grid-template-rows:minmax(60px,1fr) auto; }
+    .card-act .inner:last-child { flex:none; justify-content:flex-start; }
+    .numgrid button { padding:clamp(8px,1.5vh,14px) 0; }
+  }
+  @media (max-width: 420px) {
+    .topbar { flex-wrap:nowrap; }
+    .top-right { width:auto; justify-content:flex-end; }
+    .user-chip { display:none; }
+    header h1 { font-size:16px; letter-spacing:1px; }
+    header .round { display:block; width:100%; font-size:11.5px; }
+    .ov .st { flex-direction:column; align-items:center; gap:1px; }
+    .ov .st .t { font-size:10.5px; }
+    .card-head .meta { display:none; }
+  }
+  /* 极矮屏：压缩字号与留白，保证不出屏 */
+  @media (max-height: 660px) {
+    .wrap { gap:6px; padding-top:calc(8px + env(safe-area-inset-top)); }
+    .ov { padding:7px 12px; }
+    .ov .st .n { font-size:20px; }
+    .card-head h2 { font-size:13.5px; }
+    .card-act .hint { display:none; }
+    .numgrid button { padding:7px 0; font-size:19px; }
+    .btn { padding:10px; font-size:15px; }
+    .plist .p { padding:4px 9px; font-size:12px; }
+  }
+
+/* ==== 修整：留白与层级 ==== */
+  /* 操作区：上方两块贴顶，剩余空白落在中间，按钮组压底 */
+  .card-act .inner:first-child + .card-sep { margin-top:auto; }
+  /* 结果页：卡片随内容居中，表格行高放大到可读 */
+  .card-res { margin:auto 0; }
+  .card-res .res-body { flex:0 1 auto; }
+  .card-res table { font-size:14px; }
+  .card-res th, .card-res td { padding:9px 4px; }
+  @media (max-height: 700px) {
+    .card-res th, .card-res td { padding:5px 4px; }
+    .card-res table { font-size:12.5px; }
+  }
+
+/* 大屏余量：桌面横屏且内容不满时，适度放大关键元素，避免大片空洞 */
+  @media (min-width: 861px) and (min-aspect-ratio: 4/3) and (min-height: 780px) {
+    .wrap { gap: clamp(8px,1.4vh,18px); }
+    .plist .p { padding:8px 14px; font-size:14px; gap:8px; }
+    .plist .p .nm { max-width:170px; }
+    .numgrid { gap:12px; }
+    .numgrid button { padding:18px 0; font-size:26px; }
+    .btn { padding:15px; font-size:17px; }
+    .card-act .hint { font-size:12.5px; }
+    .ov .st .n { font-size:30px; }
+    .ov .st .t { font-size:13px; }
+    .card-head h2 { font-size:16px; }
+    .status-pill { padding:7px 18px; font-size:13.5px; }
+  }
+
+/* 登录卡：等高布局，避免按钮与输入框贴死 */
+  #loginCard .lock { display:flex; flex-direction:column; gap:10px; }
+  #loginCard .lock .icon { margin:0 auto 2px; }
+  #loginCard .lock h2 { margin-bottom:2px; }
+  #loginCard .lock .btn { margin-top:4px; }
+  #loginCard .err:empty { display:none; }
+
+/* 320 级小屏：结果表压行高，四角都要留在屏内 */
+  @media (max-width: 380px) and (max-height: 620px) {
+    .card-res th, .card-res td { padding:3px 2px; font-size:11.5px; }
+    .locked-banner { gap:10px; margin-bottom:4px; }
+    .locked-banner .n { font-size:34px; }
+    .locked-banner .lab { font-size:11.5px; }
+    .bonus-banner { padding:5px 8px; font-size:11px; margin-bottom:4px; }
+    .card-res #resetBtn { margin-top:6px; }
+  }

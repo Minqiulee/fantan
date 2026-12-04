@@ -31,11 +31,18 @@
     </div>
   </div>
 
+  <!-- 头部：品牌 + 场次（场次条与标题同一行，不再单独占卡） -->
   <header>
     <h1><span data-i18n="brand">羊多一点</span><span class="tag" data-i18n="staffTag">工作人员端</span></h1>
+    <div class="session" id="sessionBar">
+      <span class="sb-lab" data-i18n="sessionLabel">当前场次</span>
+      <span class="sb-name"><span id="sbName">—</span><span class="sb-badge hidden" id="sbBadge"></span></span>
+      <span class="sb-meta" id="sbMeta"></span>
+    </div>
     <div class="round" id="roundInfo">—</div>
   </header>
 
+  <div class="main">
   <!-- 登录锁 -->
   <div class="card" id="loginCard">
     <div class="lock">
@@ -57,15 +64,6 @@
   <!-- 主内容（登录后显示） -->
   <div id="mainContent" class="hidden">
 
-  <!-- 场次条：只展示当前场次（切换入口在顶栏，与玩家端一致） -->
-  <div class="card sess-bar" id="sessionBar">
-    <div class="sb-left">
-      <div class="sb-lab" data-i18n="sessionLabel">当前场次</div>
-      <div class="sb-name"><span id="sbName">—</span><span class="sb-badge hidden" id="sbBadge"></span></div>
-      <div class="sb-meta" id="sbMeta"></div>
-    </div>
-  </div>
-
   <!-- 选择场次（与玩家端同构：展开式选项列表，取消即原样退回） -->
   <div class="card hidden" id="cardSession">
     <h2 data-i18n="sessionPickTitle">选择场次</h2>
@@ -85,34 +83,49 @@
   <div id="sessionBody">
   <div class="status-pill st-input" id="statusPill"><span class="dot"></span><span id="statusText">待录入</span></div>
 
-  <!-- 本轮玩家统计 -->
-  <div class="card">
-    <h2 data-i18n="overview">本轮概况</h2>
-    <div class="stats">
-      <div class="st"><div class="n" id="cntReg">0</div><div class="t" data-i18n="cntReg">已扫码玩家</div></div>
-      <div class="st"><div class="n" id="cntPred">0</div><div class="t" data-i18n="cntPred">已提交预测</div></div>
+  <!-- 本局倒计时：员工端点「开始本局」后立即出现，按本局窗口实时递减；
+       玩家端顶部的是同一个窗口，这里只是换到员工自己的屏幕上盯场 -->
+  <div class="rnd-timer hidden" id="rndTimer" role="timer" aria-live="off">
+    <div class="rt-head">
+      <span class="rt-lab" data-i18n="rndTimerLab">本局倒计时</span>
+      <span class="rt-num" id="rndTimerNum">30</span>
+      <span class="rt-unit" data-i18n="rndTimerUnit">秒</span>
+      <span class="rt-tag hidden" id="rndTimerTag" data-i18n="rndTimerClosed">已截止</span>
     </div>
+    <div class="rt-bar" aria-hidden="true"><i id="rndTimerBar"></i></div>
   </div>
 
+  <!-- 本轮概况：三段横排、贴顶，不占卡位 -->
+  <div class="ov">
+    <div class="st"><div class="n" id="cntReg">0</div><div class="t" data-i18n="cntReg">已扫码玩家</div></div>
+    <div class="ov-sep"></div>
+    <div class="st"><div class="n" id="cntPred">0</div><div class="t" data-i18n="cntPred">已提交预测</div></div>
+    <div class="ov-sep"></div>
+    <div class="st"><div class="n" id="cntVetNew">0/0</div><div class="t" data-i18n="ovVetNew">老 / 新</div></div>
+  </div>
+
+  <!-- 两栏：左玩家列表 / 右操作区；窄屏自动堆叠 -->
+  <div class="grid">
+
   <!-- 本轮玩家列表（新老玩家区分） -->
-  <div class="card">
-    <h2 class="row-head"><span data-i18n="playerListTitle">本轮玩家</span><span class="row-head-meta" id="plistCount"></span></h2>
+  <div class="card card-players">
+    <div class="card-head"><h2 data-i18n="playerListTitle">本轮玩家</h2><span class="meta" id="plistCount"></span></div>
     <div class="plist" id="playerList"></div>
   </div>
 
-  <!-- 开局控制：本局未开始时，玩家登录后都停在奖品页等待，只有这里能放行 -->
-  <div class="card" id="cardStart">
-    <h2 data-i18n="startTitle">开始本局</h2>
-    <div class="start-row">
-      <button class="btn gold" id="startBtn" data-i18n="startRound">开始本局</button>
-      <div class="start-state" id="startState"></div>
-    </div>
+  <!-- 操作区：开局 + 录入 -->
+  <div class="card card-act" id="cardAct">
+
+  <!-- 开场控制：本局未开始时，玩家登录后都停在奖品页等待，只有这里能放行 -->
+  <div class="inner" id="cardStart">
+    <div class="card-head"><h2 data-i18n="startTitle">开始本局</h2><span class="start-state" id="startState"></span></div>
+    <button class="btn gold" id="startBtn" data-i18n="startRound">开始本局</button>
     <div class="hint" data-i18n="startHint">点击后，所有已登录玩家会同时进入提交预测，倒计时统一从这一刻开始。</div>
   </div>
 
   <!-- 待录入：录入并确认数字 -->
-  <div class="card" id="cardInput">
-    <h2 data-i18n="inputTitle">录入本轮数字</h2>
+  <div class="inner" id="cardInput">
+    <div class="card-head"><h2 data-i18n="inputTitle">录入本轮数字</h2><span class="sel-preview"><span data-i18n="selPreview">已选数字</span><b id="selShow">—</b></span></div>
     <div class="numgrid" id="numGrid">
       <button data-n="1"><b>1</b><i class="u"></i></button>
       <button data-n="2"><b>2</b><i class="u"></i></button>
@@ -123,29 +136,36 @@
       <button data-n="7"><b>7</b><i class="u"></i></button>
       <button data-n="8"><b>8</b><i class="u"></i></button>
     </div>
-    <div class="sel-preview"><span data-i18n="selPreview">已选数字</span><b id="selShow">—</b></div>
     <div class="err" id="inputErr"></div>
     <button class="btn gold" id="confirmBtn" disabled data-i18n="confirmLock">确认并锁定本轮数字</button>
   </div>
 
-  <!-- 已确认：结果总览 -->
-  <div class="card hidden" id="cardLocked">
-    <div class="locked-banner">
-      <div class="lab" data-i18n="lockedBanner">✓ 本轮数字已确认并锁定</div>
-      <div class="n" id="lockedNum">?</div>
-    </div>
-    <div class="bonus-banner hidden" id="bonusBanner">
-      <span class="bb-star" aria-hidden="true">★</span>
-      <span data-i18n="staffBonusTriggered">本轮命中特殊数字，全员额外奖励已触发</span>
-    </div>
-    <div id="resultTableWrap"></div>
-    <button class="btn warn" id="resetBtn" data-i18n="resetRound">开始新一轮</button>
-  </div>
-  </div><!-- /sessionBody -->
+  </div><!-- /cardAct -->
+
+  </div><!-- /grid -->
 
   <div class="conn-lost hidden" id="connLost" data-i18n="connLost">⚠ 连接中断，正在重试…</div>
-  <button class="logout-link" id="logoutBtn" data-i18n="logout">退出登录</button>
+  </div><!-- /sessionBody -->
+
+  <!-- 已确认：结果总览（替换整个工作区，全宽呈现） -->
+  <div class="card hidden" id="cardLocked">
+    <div class="res-body">
+      <div class="locked-banner">
+        <div class="lab" data-i18n="lockedBanner">✓ 本轮数字已确认并锁定</div>
+        <div class="n" id="lockedNum">?</div>
+      </div>
+      <div class="bonus-banner hidden" id="bonusBanner">
+        <span class="bb-star" aria-hidden="true">★</span>
+        <span data-i18n="staffBonusTriggered">本轮命中特殊数字，全员额外奖励已触发</span>
+      </div>
+      <div class="table-wrap" id="resultTableWrap"></div>
+    </div>
+    <button class="btn warn" id="resetBtn" data-i18n="resetRound">开始新一轮</button>
   </div>
+  </div><!-- /mainContent -->
+
+  <button class="logout-link hidden" id="logoutBtn" data-i18n="logout">退出登录</button>
+  </div><!-- /main -->
 </div>
 <div id="toast"></div>
 

@@ -47,6 +47,7 @@
       overview: '本轮概况',
       cntReg: '已扫码玩家',
       cntPred: '已提交预测',
+      ovVetNew: '老 / 新',
 
       playerListTitle: '本轮玩家',
       plistCount: '共 {total} 人 · 新 {new} / 老 {vet}',
@@ -76,6 +77,11 @@
 
       lockedBanner: '✓ 本轮数字已确认并锁定',
       staffBonusTriggered: '本轮命中特殊数字，全员额外奖励已触发',
+      // 员工端本局倒计时（与玩家端同一窗口长度，按本局开始时间实时递减）
+      rndTimerLab: '本局倒计时',
+      rndTimerUnit: '秒',
+      rndTimerClosed: '已截止',
+      rndTimerWaiting: '等待中',
       resetRound: '开始新一轮',
       toastNewRound: '已进入第 {round} 轮，等待录入',
       startTitle: '开始本局',
@@ -349,7 +355,6 @@
 
       p_predTitle: '提交预测',
       p_predBtn: '确认提交',
-      p_predHint: '点选即同步到现场大屏；倒计时结束前可提交，提交后不可修改；超时未提交将按当前已选内容自动提交。',
       p_oeCol: '单双',
       p_numCol: '数字',
 
@@ -493,6 +498,7 @@
       overview: '本輪概況',
       cntReg: '已掃碼玩家',
       cntPred: '已提交預測',
+      ovVetNew: '老 / 新',
 
       playerListTitle: '本輪玩家',
       plistCount: '共 {total} 人 · 新 {new} / 老 {vet}',
@@ -522,6 +528,11 @@
 
       lockedBanner: '✓ 本輪數字已確認並鎖定',
       staffBonusTriggered: '本輪命中特殊數字，全員額外獎勵已觸發',
+      // 員工端本局倒數（與玩家端同一窗口長度，按本局開始時間實時遞減）
+      rndTimerLab: '本局倒數',
+      rndTimerUnit: '秒',
+      rndTimerClosed: '已截止',
+      rndTimerWaiting: '等待中',
       resetRound: '開始新一輪',
       toastNewRound: '已進入第 {round} 輪，等待錄入',
       startTitle: '開始本局',
@@ -794,7 +805,6 @@
 
       p_predTitle: '提交預測',
       p_predBtn: '確認提交',
-      p_predHint: '點選即同步到現場大屏；倒數結束前可提交，提交後不可修改；逾時未提交將按當前已選內容自動提交。',
       p_oeCol: '單雙',
       p_numCol: '數字',
 
@@ -937,6 +947,7 @@
       overview: 'This Round',
       cntReg: 'Scanned players',
       cntPred: 'Predictions submitted',
+      ovVetNew: 'Returning / new',
 
       playerListTitle: 'Players This Round',
       plistCount: '{total} total · {new} new / {vet} returning',
@@ -966,6 +977,11 @@
 
       lockedBanner: '✓ Number confirmed & locked',
       staffBonusTriggered: 'Special number hit — all-participant bonus triggered',
+      // Staff-side round countdown (same window as the player timer, ticks from round start)
+      rndTimerLab: 'Round ends in',
+      rndTimerUnit: 's',
+      rndTimerClosed: 'Closed',
+      rndTimerWaiting: 'Waiting',
       resetRound: 'Start New Round',
       toastNewRound: 'Entered round {round}, awaiting entry',
       startTitle: 'Start This Round',
@@ -1259,7 +1275,6 @@
 
       p_predTitle: 'Place your prediction',
       p_predBtn: 'Confirm & submit',
-      p_predHint: 'Your pick syncs to the screen instantly. Submit before the countdown ends — no changes after that; anything unstaked is auto-submitted when time runs out.',
       p_oeCol: 'Odd/Even',
       p_numCol: 'Number',
 

@@ -133,7 +133,7 @@
     return sessions.filter(function (s) { return s.status === 'open'; });
   }
 
-  /** 场次条：只展示当前场次名称与状态，入口统一在顶栏 */
+  /** 场次条：只展示当前场次名称与状态（在头部同一行呈现，切换入口统一在顶栏） */
   function renderSessionBar() {
     var cur = currentSession();
     $('sbName').textContent = cur ? cur.name : '—';
@@ -170,9 +170,11 @@
     $('switchSessBtn').classList.toggle('hidden', !loggedIn || picking || !openSessions().length);
     $('cardSession').classList.toggle('hidden', !loggedIn || !picking);
     $('sessCancel').classList.toggle('hidden', !loggedIn || !picking || !cur);
+    // 头部场次条：选择场次时收起（选择卡本身就是场次上下文）
     $('sessionBar').classList.toggle('hidden', !loggedIn || picking);
     $('sessionBody').classList.toggle('hidden', !loggedIn || picking || !cur);
     $('noSessionCard').classList.toggle('hidden', !loggedIn || picking || !!cur);
+    $('logoutBtn').classList.toggle('hidden', !loggedIn);
   }
 
   /** 选择场次卡里的选项列表（整行可点，当前场次打勾） */
@@ -329,10 +331,81 @@
   $('adminBtn').addEventListener('click', goAdmin);
   $('btnGoAdmin').addEventListener('click', goAdmin);
 
+  /* ---------- 本局倒计时 ----------
+   * 与玩家端顶部倒计时是**同一个窗口**：起点取服务端 state.startedAt（员工端点「开始本局」
+   * 那一刻），长度取 state.betWindowMs（部署级配置，不在前端写死）。
+   * 本地只负责按帧画出来，时钟用每次快照里的 serverTime 校准偏移 —— 员工机时间不准也不影响。
+   * 显示条件只有一条：本局已开始且未开奖。开奖（locked）或新一轮（reset 后 started=false、
+   * startedAt=null）都由服务端状态驱动，这里跟着隐藏，复位不需要额外代码。 */
+  var RND_TICK_MS = 200;
+  var rndTimerId = 0;
+  var rndClockSkew = 0;        // 服务端时间 - 本地时间
+
+  /** 本局窗口：{ startAt, endAt, windowMs }；本局未开始返回 null。 */
+  function roundWindow() {
+    var s = state;
+    if (!s || !s.started || s.startedAt == null) return null;
+    var startAt = Number(s.startedAt);
+    var winMs = Number(s.betWindowMs) || 0;
+    // 窗口长度缺失时不画进度条，但也不假装有倒计时：宁可藏起来，不给错数
+    if (!(winMs > 0)) return null;
+    return { startAt: startAt, endAt: startAt + winMs, windowMs: winMs };
+  }
+
+  function rndRemainMs() {
+    var w = roundWindow();
+    if (!w) return -1;
+    return w.endAt - (Date.now() + rndClockSkew);
+  }
+
+  /** 倒计时显隐 + 启停。render() 每帧调一次。 */
+  function paintRoundTimer() {
+    var box = $('rndTimer');
+    if (!box) return;
+    var w = roundWindow();
+    var show = !!w && !(state && state.locked);
+    box.classList.toggle('hidden', !show);
+    if (!show) { stopRoundTimer(); return; }
+    tickRoundTimer();
+    if (!rndTimerId) rndTimerId = setInterval(tickRoundTimer, RND_TICK_MS);
+  }
+
+  function stopRoundTimer() {
+    if (rndTimerId) { clearInterval(rndTimerId); rndTimerId = 0; }
+  }
+
+  function tickRoundTimer() {
+    var w = roundWindow();
+    if (!w) { stopRoundTimer(); return; }
+    var remain = Math.max(0, rndRemainMs());
+    var sec = Math.ceil(remain / 1000);
+
+    var num = $('rndTimerNum');
+    if (num && num.textContent !== String(sec)) num.textContent = String(sec);
+
+    var fill = $('rndTimerBar');
+    if (fill) fill.style.transform = 'scaleX(' + Math.max(0, Math.min(1, remain / w.windowMs)).toFixed(4) + ')';
+
+    var box = $('rndTimer');
+    if (box) {
+      box.classList.toggle('expired', remain <= 0);
+      box.classList.toggle('urgent', remain > 0 && remain <= 10000);
+    }
+    var tag = $('rndTimerTag');
+    if (tag) tag.classList.toggle('hidden', remain > 0);
+  }
+
   /* ---------- 渲染 ---------- */
   function render() {
     var s = state;
-    if (!s) { $('roundInfo').textContent = '—'; return; }
+    if (!s) {
+      $('roundInfo').textContent = '—';
+      paintRoundTimer();
+      return;
+    }
+
+    // 每次快照都校准一次时钟偏移（SSE 与轮询都会走到这里，误差不会累积）
+    if (s.serverTime) rndClockSkew = Number(s.serverTime) - Date.now();
 
     $('roundInfo').textContent = s.session.name + ' · ' + t('roundInfo', { round: s.round }) +
       (s.locked ? ' · ' + t('roundLocked') : ' · ' + t('roundOngoing'));
@@ -341,7 +414,8 @@
     $('statusPill').className = 'status-pill ' + (locked ? 'st-locked' : 'st-input');
     $('statusText').textContent = t(locked ? 'statusLocked' : 'statusInput');
 
-    $('cardInput').classList.toggle('hidden', locked);
+    // 锁定后：工作区（概况 + 玩家列表 + 录入）整块换成全宽结果视图，避免同样的信息出现两遍
+    $('sessionBody').classList.toggle('hidden', locked);
     $('cardLocked').classList.toggle('hidden', !locked);
 
     // 开局卡：本局未开始 / 已开始各一种表现；已开奖则整卡收起（这一局结束了）
@@ -360,8 +434,11 @@
       : s.players.filter(function (p) { return p.submitted; }).length;
     $('cntReg').textContent = reg;
     $('cntPred').textContent = pred;
+    var vetN = s.players.filter(function (p) { return p.isVeteran; }).length;
+    $('cntVetNew').textContent = vetN + '/' + Math.max(0, reg - vetN);
 
     renderPlayerList(s);
+    paintRoundTimer();
 
     if (locked) {
       $('lockedNum').textContent = s.number;
@@ -468,6 +545,7 @@
     streamClosed = true;
     if (streamWatchdog) { clearInterval(streamWatchdog); streamWatchdog = null; }
     if (es) { es.close(); es = null; }
+    stopRoundTimer();   // 断流期间没有新快照可校准，先停表，重连后 render 会重新起算
   }
 
   /** 建立 SSE 连接：绑定当前场次，只收本场次的事件。
