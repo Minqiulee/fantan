@@ -932,6 +932,9 @@ function buildStatePayload(session, pid, view) {
     // 开始时统一切到提交预测并起算倒计时（见 startedAt）。
     started: session.startedAt != null,
     startedAt: session.startedAt != null ? session.startedAt : null,
+    // 下注窗口长度（ms）。奖品页在开局前就要把「限时 N 秒」告诉玩家，那时 me.bet 还不存在，
+    // 所以把配置值单列一份下发，避免前端把 30 写死。
+    betWindowMs: BET_WINDOW_MS,
     // 席位：seatCount 是配置的容纳人数，seats 是占用情况（选座界面依赖它实时刷新），
     // mySeat 只对本机已登记玩家有意义（未登记 / 新一轮开局前为 null）
     seatCount: session.seatCount,

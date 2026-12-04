@@ -756,6 +756,64 @@
    */
   var PRIZE_TIER_ORDER = ['both', 'number', 'oddeven', 'miss'];
 
+  /**
+   * 把带占位符的文案填进元素：占位符替换出来的片段用 <b> 标金色，其余按纯文本节点插入。
+   * 不用 innerHTML 拼后台文案，避免奖品/说明里的尖括号被当成标签。
+   */
+  function fillTemplate(el, tpl, vals, boldKeys) {
+    while (el.firstChild) el.removeChild(el.firstChild);
+    String(tpl).split(/(\{\w+\})/).forEach(function (part) {
+      var hit = /^\{(\w+)\}$/.exec(part);
+      if (!hit) { if (part) el.appendChild(document.createTextNode(part)); return; }
+      var k = hit[1];
+      var v = vals[k];
+      if (v == null || v === '') { el.appendChild(document.createTextNode(part)); return; }
+      if (!boldKeys || boldKeys.indexOf(k) < 0) {
+        el.appendChild(document.createTextNode(String(v)));
+        return;
+      }
+      var b = document.createElement('b');
+      b.textContent = String(v);
+      el.appendChild(b);
+    });
+  }
+
+  /**
+   * 限时条：秒数取服务端 betWindowMs（窗口长度是部署级配置，不能在前端写死 30）。
+   * 老服务端没有这个字段、玩家又还没开局（me.bet 为 null）时宁可整条不展示，也不猜一个数字。
+   */
+  function renderPrizeLimit(s) {
+    var band = $('prizeLimit');
+    var text = $('prizeLimitText');
+    if (!band || !text) return;
+    var ms = (s && s.betWindowMs) || (s && s.me && s.me.bet && s.me.bet.windowMs) || 0;
+    if (!ms) { band.classList.add('hidden'); return; }
+    band.classList.remove('hidden');
+    text.textContent = t('p_prizeLimit', { n: Math.round(ms / 1000) });
+  }
+
+  /**
+   * 全员额外奖励提示：特殊数字与文案都来自 bonus 配置（三语对象），未启用（number=null）整块隐藏。
+   * 只配了数字没写文案时用内置文案兜底，与结果页保持一致。
+   */
+  function renderPrizeBonusHint(s) {
+    var box = $('prizeBonus');
+    var text = $('prizeBonusText');
+    if (!box || !text) return;
+    var b = (s && s.bonus) || {};
+    if (b.number == null) {
+      box.classList.add('hidden');
+      text.textContent = '';
+      return;
+    }
+    // 说明写的是「谁能领、领什么」的完整一句（设计稿也是这句），优先用它；
+    // 只填了名称的场次就用名称，两样都空时回落到内置文案（与结果页一致）。
+    var prize = localizedText(b.desc) || localizedText(b.title) || t('p_bonusDefTitle');
+    box.classList.remove('hidden');
+    // 只把特殊数字标金色：奖品那句是后台整段文案，整句标金会比设计稿重得多
+    fillTemplate(text, t('p_prizeBonusHint'), { n: b.number, prize: prize }, ['n']);
+  }
+
   function renderPrizePage(s) {
     var box = $('prizeList');
     if (!box) return;
@@ -772,6 +830,8 @@
         '</div>';
     }).join('');
     box.innerHTML = html || '<div class="hint" style="margin:0;text-align:center">' + esc(t('p_prizeEmpty')) + '</div>';
+    renderPrizeLimit(s);
+    renderPrizeBonusHint(s);
   }
 
   /* ---------- 网络（SSE 实时推送 + 断线重连） ---------- */

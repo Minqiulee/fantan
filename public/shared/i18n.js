@@ -409,6 +409,8 @@
 
       /* 奖品页（规则之后、本局开始之前） */
       p_prizePageTitle: '本场奖品',
+      p_prizeLimit: '限时 {n} 秒',
+      p_prizeBonusHint: '若结果是 {n} 只羊时，{prize}',
       p_prizeWaiting: '等待工作人员开始本局…',
       p_prizeWaitHint: '本局开始后会自动进入提交预测，请留在本页面等候。',
       p_prizeEmpty: '本场奖品还在准备中',
@@ -853,6 +855,8 @@
 
       /* 獎品頁（規則之後、本局開始之前） */
       p_prizePageTitle: '本場獎品',
+      p_prizeLimit: '限時 {n} 秒',
+      p_prizeBonusHint: '若結果是 {n} 隻羊時，{prize}',
       p_prizeWaiting: '等待工作人員開始本局…',
       p_prizeWaitHint: '本局開始後會自動進入提交預測，請留在本頁面等候。',
       p_prizeEmpty: '本場獎品還在準備中',
@@ -1317,6 +1321,8 @@
 
       /* Prize page (after the rules, before the round starts) */
       p_prizePageTitle: "Prizes for this session",
+      p_prizeLimit: 'Time limit: {n}s',
+      p_prizeBonusHint: 'If the result is {n} sheep, {prize}',
       p_prizeWaiting: 'Waiting for staff to start this round…',
       p_prizeWaitHint: 'You will be moved to prediction automatically once the round starts — please stay on this page.',
       p_prizeEmpty: 'Prizes for this session are still being prepared',
