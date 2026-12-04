@@ -15,7 +15,11 @@
   --serif: "Songti SC", "STSong", "Source Han Serif SC", "Noto Serif CJK SC", "SimSun", serif;
 }
 * { margin: 0; padding: 0; box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+/* 背景图素材（assets/bg-cloud-gold.webp）铺在 body 上：
+   设 100% 高度，背景就永远有一整块视口可铺，cover 才不会在移动端按
+   「小视口 + 文档高度」去算缩放，导致比例算错或露出白边。 */
 html, body { height: 100%; }
+body { min-height: 100%; }
 
 html[lang="zh-HK"] { --serif: "Songti TC", "Songti SC", "STSong", "Noto Serif CJK TC", "SimSun", serif; }
 html[lang="zh-HK"] body {
@@ -23,29 +27,65 @@ html[lang="zh-HK"] body {
     "Hiragino Sans CNS", "Noto Sans CJK HK", "STHeiti", sans-serif;
 }
 
+/* 背景：素材图（assets/bg-cloud-gold.webp，2760×1536）铺满整个大屏。
+ *
+ * 铺法只有三条，改之前先读：
+ *   1. fixed + inset:0：背景锚在视口上，不随内容高度变化；内容再高也不会出现
+ *      「图只铺了第一屏、下面接一段纯色」的断层。
+ *   2. background-size: cover：等比放大到刚好盖满，**任何分辨率都不变形**。
+ *      代价是画面比例与素材不一致时会有裁切（宽屏裁上下、竖屏裁左右）——
+ *      素材的四角回纹是构图骨架，所以裁切锚点用 center，
+ *      让上下 / 左右对称地各裁一点，回纹与祥云仍落在画面四边。
+ *   3. 不叠任何压暗层（body::after 已停用）：实测背景的暖金与前景的暗红是
+ *      同一套配色，原图直接铺上去画面更统一；前景（金沿 / 盘 / 匾 / 页脚）
+ *      都自带暗底与阴影，不依赖背景压暗来保证对比。
+ *      唯一例外是竖屏——见下面 @media 里换 felt.jpg 那一档。
+ */
+body::before {
+  content: ""; position: fixed; inset: 0; z-index: -1;
+  pointer-events: none;
+  background: url("/assets/bg-cloud-gold.webp") center center / cover no-repeat,
+              url("/assets/felt.jpg") center / cover no-repeat,
+              #0a0507;
+}
+/* 压暗层：已停用。保留空规则是为了不删掉这个层，日后若要恢复边缘装饰再往这里写。 */
+body::after {
+  content: none;
+}
+
+/* 竖屏 / 窄屏（判据与 .board.is-grid 一致，即 JS 的 isRing=false）：**不铺祥云图**，
+   改用绒布胎 felt.jpg。
+ *
+ * 为什么竖屏换图而不是压暗：竖视口下 cover 只截到素材正中一条竖带，
+ * 大朵祥云正好顶到牌匾两侧、金边互相粘在一起；而「當前沒有進行中的場次」
+ * 这行提示是无底衬的低饱和金字，压在祥云亮部上直接读不出来。
+ * 压暗能救字，但会把图压得看不出来；换成一整片深红绒面，
+ * 牌匾、标签、盘面、页脚字全部落在均匀暗底上，比任何压暗都干净。
+ *
+ * felt.jpg 是纯织物纹理，没有构图元素，所以 center / cover 怎么裁都无损；
+ * 铺法与桌面共用同一套（fixed + inset:0），只是换源。
+ * 桌面端刻意保留祥云图——那里的祥云只落在画面四边，不挡内容。 */
+@media (max-aspect-ratio: 3/4) {
+  body::before {
+    background: url("/assets/felt.jpg") center center / cover no-repeat, #0a0507;
+  }
+}
+
 body {
   font-family: -apple-system, "PingFang SC", "PingFang HK", "Microsoft YaHei", "STHeiti", sans-serif;
   color: var(--text);
-  /* 绒布胎：整张桌面压成中性近黑（参考图桌心 #0f0d0f、桌沿外侧 #130405），
-     只在屏幕上方留一团从灯下来的暖光；菱形暗纹压得更淡，只出织物感 */
-  background:
-    /* 顶光：窄而亮的暖光池落在屏幕上方，往下迅速衰减，画面才有方向感 */
-    radial-gradient(34% 26% at 50% -6%, rgba(255, 206, 144, .40), rgba(255, 158, 80, .10) 48%, transparent 76%),
-    /* 压暗层：把绒布本身的暗红压成中性近黑，只留一点暖底子 */
-    linear-gradient(180deg, rgba(11, 9, 11, .50) 0%, rgba(8, 7, 9, .70) 48%, rgba(5, 5, 7, .84) 100%),
-    /* 暗角：桌心到四角一路压黑，主体（盘与匾）才浮得出来 */
-    radial-gradient(120% 100% at 50% 44%, rgba(4, 4, 6, 0) 22%, rgba(3, 3, 5, .84) 100%),
-    repeating-linear-gradient(45deg, rgba(0, 0, 0, .05) 0 1px, transparent 1px 46px),
-    repeating-linear-gradient(-45deg, rgba(0, 0, 0, .05) 0 1px, transparent 1px 46px),
-    url("/assets/felt.jpg") center / cover no-repeat,
-    #0a0507;
+  /* 底子交给 body::before 的背景图；这里只留纯色兜底。
+     顶光 / 暗角渐变已停用（原先是为了压 felt.jpg 而加的），
+     桌面端现在铺祥云原图，多加一层就会把原图颜色压偏。 */
+  background: #0a0507;
   overflow: hidden;
   -webkit-font-smoothing: antialiased;
 }
 
 /* ---------- 装饰：已全部移除 ----------
-   屏幕边框、四角回纹、祥云图、星点都不再渲染；背景仍是 body 上原样的 felt.jpg
-   （叠色与暗角未动，颜色 / 明暗 / 饱和度与改动前一致）。 */
+   屏幕边框、四角回纹、祥云图、星点都不再渲染；背景换成了 assets/bg-cloud-gold.webp
+   （桌面）与 assets/felt.jpg（竖屏），见文件开头的 body::before。
+   背景不占布局、不接交互（pointer-events: none），前景层级（.board z-index: 2）不受影响。 */
 
 /* ---------- 骨架 ---------- */
 .board { position: relative; z-index: 2; height: 100%; display: flex; flex-direction: column; }
@@ -466,14 +506,19 @@ body {
   -webkit-text-fill-color: rgba(234, 208, 164, .82); background: none; filter: none;
 }
 
-/* 空态提示：只有"还没人 / 没场次"时才出现，挂在匾下 */
+/* 空态提示：只有"还没人 / 没场次"且 .on 时才出现，挂在匾下。
+   只在手机端（.board.is-grid，即 JS 的 isRing=false 的同一判据）显示：
+   桌面大屏上牌匾本身就是空态指示（idle 态的「待開獎」），
+   再挂一行字反而挤在匾下、和页脚抢位置。 */
 .hint {
   display: none;
   font-family: var(--serif);
   font-size: clamp(12px, 1.7vh, 19px); letter-spacing: .22em; text-indent: .22em;
   color: #dfc39a; text-shadow: 0 1px 8px rgba(0, 0, 0, .7);
 }
-.hint.on { display: block; }
+/* 手机端：大屏的 idle 匾在窄屏里被压小，「待開獎」不足以说明为什么是空的，
+   才需要这行字补一句。 */
+.board.is-grid .hint.on { display: block; }
 
 /* ---------- 页脚：一条状态线，压在桌沿外侧的暗处 ---------- */
 .bar {

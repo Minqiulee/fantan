@@ -3548,7 +3548,13 @@ const MIME = {
   '.json': 'application/json; charset=utf-8',
   '.png': 'image/png',
   '.svg': 'image/svg+xml',
-  '.ico': 'image/x-icon'
+  '.ico': 'image/x-icon',
+  /* public/assets 下的贴图（pad / plaque / chip / bg-cloud-gold）都是 WebP；
+     漏掉这一行会统一退回 application/octet-stream，浏览器靠嗅探仍能显示，
+     但失去 MIME 语义、也没法让 CDN / 代理按图片类型缓存与压缩 */
+  '.webp': 'image/webp',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg'
 };
 
 /**
