@@ -770,16 +770,12 @@
     var rod = document.createElement('i');
     rod.className = 'pz-rod';
     var nm = document.createElement('div');
-    // 字號按字數分檔：4 字以內最大，5–7 字收一檔，再長就兩行（152px 盤寬下兩行仍讀得出）
+    // 字號按字數分檔：4 字以內最大，5–7 字收一檔，再長再收一檔（幕布寬度有限，靠降档保证完整显示）
     nm.className = 'pz-name' + (name.length > 7 ? ' sm' : (name.length > 4 ? ' md' : ''));
     nm.textContent = name;
-    var seat = document.createElement('div');
-    seat.className = 'pz-seat';
-    seat.textContent = t('bs_seat', { n: slot.no });
 
     cloth.appendChild(rod);
     cloth.appendChild(nm);
-    cloth.appendChild(seat);
 
     if (bonusLabel) {
       var pill = document.createElement('div');
@@ -801,7 +797,8 @@
 
     wrap.appendChild(cloth);
     wrap.setAttribute('role', 'img');
-    wrap.setAttribute('aria-label', name + ' · ' + seat.textContent +
+    // 幕布上不再渲染席号（盘面上方 .seat-head 已有），读屏仍保留，凭 aria-label 定位这一席
+    wrap.setAttribute('aria-label', name + ' · ' + t('bs_seat', { n: slot.no }) +
       (bonusLabel ? ' · ' + bonusLabel + (bonusName ? ' ' + bonusName : '') : ''));
 
     slot.card.refs.oeWrap.appendChild(wrap);

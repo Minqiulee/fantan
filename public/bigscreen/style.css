@@ -177,7 +177,12 @@ body {
 .seat {
   position: absolute; left: 0; top: 0;
   width: var(--sw, 200px); height: var(--sw, 200px);
-  font-size: calc(var(--sw, 200px) * .072);
+  /* 盘内文字的基准字号。这个系数是**整块盘面**的字号基准（数字键 / 牌面 / 幕布都吃它），
+     不是只作用在奖品幕布上。
+     .072 → .096：12 席 1080p 下奖名 12.4px → 16.6px（+33%），1280p 下 8.3px → 11.1px。
+     上限的判据是压力测试（见下一步验证）：18 字长奖品名 + 长加奖名在 .096 下仍留 5px 余量；
+     .102 起加奖胶囊开始压到下摆金绳，不再上调。 */
+  font-size: calc(var(--sw, 200px) * .096);
   transform: translate(-50%, -50%);
   /* 缺省角度写在 .seat 上（写在 .pc 上会盖掉 .seat 的继承值，盘就不转了） */
   --pc-rot: 0deg;
@@ -480,19 +485,49 @@ body {
   color: #f3d9a6;
   text-shadow: 0 .06em .2em rgba(28, 0, 0, .9), 0 0 .55em rgba(255, 190, 90, .26);
 }
+/* 数字的**绘制盒**是整张匾，不是红芯里那条 38% 的窄带 —— 这一点必须记住：
+   background-clip:text 是拿盒子当模板的，只有落在盒子内的字形像素会上色，
+   出盒的笔画一律不画（等价于 overflow:hidden 切字）。
+   原先是 top:41%/bottom:21%，盒高 = 0.38 匾高 = 0.73em，正好等于字身（等高数字的
+   大写高度），但那只是"刚好齐边"。Georgia 的默认数字是老式数字（非等高）：
+   3/4/5/7/9 有下伸部，落到基线以下 ~0.16em；6/8 越过上缘；0 的底弧压在基线。
+   于是这些数字的下半截整块消失（"3" 的下半圈、"5" 的尾勾），用户看到的就是"被截断"。
+   —— font-variant-numeric: lining-nums 在 Georgia 上不生效（字体没有 lnum 特性，
+      实测换特性前后字形墨迹完全一致），所以别指望它把数字掰成等高。
+
+   字号也随之从 52cqh 收到 44cqh，这是版面逼出来的，不是审美：
+   匾面留给数字的那条净空（标签"本場結果"墨迹下沿 ~40.8% → 匾底金雕上沿 ~81.8%）
+   只有 149px（1920×1080 下），而老式数字的全高 = 上伸到顶 0.73em + 下伸 0.16em = 0.89em。
+   52cqh 时墨迹 168px，装不下 —— 要么压住标签，要么扎进金雕花纹。
+   44cqh 时全墨迹 143px，上下各剩 3px，两头都不碰。
+   要恢复原来那个大小，唯一的路是把 Georgia 换成有等高数字（lining figures）的字体，
+   届时下伸部消失，52cqh 就又装得下了。 */
 .plq-num {
-  position: absolute; left: 27%; right: 27%; top: 41%; bottom: 21%;
+  position: absolute; left: 27%; right: 27%;
+  /* 0.39 / 0.23 匾高，按"字号 ≈ 0.44 匾高"折算成 em；精确值在末尾的容器查询里覆盖 */
+  top: 0; bottom: 0; padding: .8864em 0 .5227em;
   z-index: 1; display: flex; align-items: center; justify-content: center;
   font-family: "Georgia", "Times New Roman", var(--serif);
-  /* 字号按匾高给：数字框高 38%，字身去掉上下留白正好填满 */
-  font-size: min(clamp(92px, 10vw, 286px), 20vh);
+  /* 字号按匾高给：内容区高 38%，字身（含下伸部）正好落在这条净空里 */
+  font-size: min(clamp(78px, 8.46vw, 242px), 16.9vh);
   font-weight: 700; line-height: 1;
   font-variant-numeric: lining-nums tabular-nums;
   /* 鎏金数字：顶上一道近白的反光，腰上转到饱和金，底下压到深琥珀再回一道亮边，
      跟参考图里那枚大字一样有"铸出来的厚度"而不是一片平黄 */
-  background: linear-gradient(176deg,
-    #fffdf6 0%, #fff5d6 13%, #fae0a2 32%, #eebc55 54%,
-    #cf8f2c 74%, #a26614 88%, #f4d795 100%);
+  background-color: #f4d795;
+  background-image:
+    linear-gradient(176deg,
+      #fffdf6 0%, #fff5d6 13%, #fae0a2 32%, #eebc55 54%,
+      #cf8f2c 74%, #a26614 88%, #f4d795 100%),
+    /* 下伸部那一截的续色。起点必须等于渐变在**盒子底沿**的实际颜色：
+       176deg 是斜的，梯度线的 100% 落在盒底左角，中线处只走到 ~91%，
+       所以底沿是 #bd8b3e 这个深金，而不是末档的亮金 #f4d795 ——
+       直接拿末档接会留下一道平色硬边（像在字上打了一条亮条）。 */
+    linear-gradient(to bottom, #bd8b3e 77%, #ad7a2c 80%, #a26614 84%, #8f5a12 100%);
+  /* 渐变仍按原来那条窄带（0.38 匾高）铺，免得盒子变高后金色被拉淡 */
+  background-repeat: no-repeat, no-repeat;
+  background-size: 100% .8636em, 100% 100%;
+  background-position: 0 .8864em, 0 0;
   -webkit-background-clip: text; background-clip: text; color: transparent;
   filter:
     drop-shadow(0 .016em .028em rgba(56, 16, 0, .85))
@@ -501,6 +536,9 @@ body {
     drop-shadow(0 0 .58em rgba(255, 148, 44, .34));
 }
 .plaque.idle .plq-num {
+  /* 「待開獎」是行小字，用不着撑盒：把盒子退回原来那条窄带，
+     padding 归零，位置跟改动前逐像素一致（上面的撑盒只为容纳数字的下伸部）。 */
+  top: 41%; bottom: 21%; padding: 0;
   font-size: clamp(15px, 2.9vh, 34px); font-weight: 700; line-height: 1;
   letter-spacing: .2em; text-indent: .2em;
   -webkit-text-fill-color: rgba(234, 208, 164, .82); background: none; filter: none;
@@ -691,39 +729,54 @@ body {
 .pz-cord::before { left: .72em; }
 .pz-cord::after { right: .72em; }
 
-/* 獎名：字號按字數分三檔，小盤面（12 席約 152px）正文字號仍 18.5px 起，不會糊成一片 */
-/* 底色改亮红后，獎名用近白金色 + 更深更厚的阴影，远距离也能咬住底色 */
+/* 獎名：字號按字數分三檔。截断策略：**不截字**，超长就折行并降档。
+   app.js 的 nm.className 依字数选档（≤4 / 5-7 / >7），三档字号递减，
+   所以「字数多 → 字号小一点但仍完整显示」比「截成 2 行 + 省略号」可读。
+   这里去掉 -webkit-line-clamp + overflow: hidden（原来是 2 行钳死，第 3 行起直接被吃掉）。 */
 .pz-name {
   position: relative; z-index: 1; margin: 0; max-width: 100%;
   font-family: var(--serif); font-weight: 700; font-size: 1.78em; line-height: 1.18;
   letter-spacing: .14em; text-indent: .14em; text-align: center; color: #fff1cf;
   text-shadow: 0 .07em .2em rgba(60, 0, 6, .85), 0 0 .5em rgba(60, 0, 6, .5);
   overflow-wrap: anywhere;
-  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+  /* 内容超高时优先压缩自己（flex-shrink），把剩余空间让给加奖胶囊 */
+  flex: 0 1 auto; min-height: 0;
 }
 .pz-name.md { font-size: 1.4em; letter-spacing: .01em; text-indent: .01em; line-height: 1.2; }
 .pz-name.sm { font-size: 1.16em; letter-spacing: 0; text-indent: 0; line-height: 1.24; }
 
-/* 席號：與盤面上方 .seat-tag 同一套說法（貴賓 N），一一對應的憑證是這一行 */
-.pz-seat {
-  position: relative; z-index: 1;
-  font-family: var(--serif); font-weight: 700;
-  font-size: .72em; font-size: max(.72em, 10px); line-height: 1.2;
-  letter-spacing: .24em; text-indent: .24em; color: #ffdcb4; white-space: nowrap;
-  text-shadow: 0 .05em .14em rgba(60, 0, 6, .8);
-}
+/* 席號已从幕布移除：盘面上方 .seat-head 的「貴賓 N」是同一信息，幕布上重复一遍
+   只占掉本来就紧张的竖向空间（12 席 1080p 下幕布内高只有 ~117px）。
+   腾出的空间全部给 .pz-name，由 flex 居中自动分配，无需额外调 padding。 */
 
-/* 全員加獎：本輪命中特殊數字時掛在席號下面，金底黑字，遠看也知道這份是額外的 */
+/* 全員加獎：本輪命中特殊數字時緊跟獎名，金底黑字，遠看也知道這份是額外的。
+   排版规则：
+     1. 胶囊最宽吃满幕布内宽，超出就整行换行（不给 ellipsis）——
+        幕布很窄（12 席 1080p 下内宽只有 ~128px），长奖品名必须竖着长，不能横向截断。
+     2. 标签（b）独占一行居中，奖品名（span）另起一行居中；两者都可以折行，
+        所以要把 inline-flex 改成 column，否则 flex 会把 nowrap 的子元素压成竖条。
+     3. white-space: normal + overflow-wrap: anywhere 允许在任意字间断行；
+        澳门 / 香港奖品名里常带空格，两行内排得开。 */
 .pz-bonus {
   position: relative; z-index: 1; margin-top: .12em;
-  display: inline-flex; align-items: center; gap: .34em; max-width: 100%;
-  padding: .1em .44em .1em .28em; border-radius: 99px;
-  font-size: .6em; font-size: max(.6em, 8px); line-height: 1.35; color: #2f1400;
+  display: flex; flex-direction: column; align-items: center; gap: .06em;
+  max-width: 100%; box-sizing: border-box;
+  padding: .12em .5em .14em; border-radius: .32em;
+  font-size: .6em; font-size: max(.6em, 8px); line-height: 1.3; color: #2f1400;
+  text-align: center;
   background: linear-gradient(180deg, #edd49b 0%, #c2a05c 62%, #a07b34 100%);
   box-shadow: 0 .05em .14em rgba(0, 0, 0, .45), inset 0 .04em 0 rgba(255, 245, 215, .45);
 }
-.pz-bonus b { font-weight: 800; letter-spacing: .06em; white-space: nowrap; }
-.pz-bonus span { font-weight: 700; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pz-bonus b {
+  font-weight: 800; letter-spacing: .04em; white-space: normal;
+  /* 标签是固定短语（「全員加獎」），永不折行；宽度不够时允许横向略微超出胶囊内距 */
+  flex: 0 0 auto;
+}
+.pz-bonus span {
+  font-weight: 700; min-width: 0; white-space: normal; overflow-wrap: anywhere;
+  /* 长奖品名换行显示，不截断 */
+  display: block;
+}
 
 /* 幕落：從金桿往下展開，不是整塊淡入——落下本身就是「本局結束」的提示 */
 @keyframes pzDrop {
@@ -742,7 +795,15 @@ body {
 /* 有了容器查询，字号直接按匾高算，任何视口 / 网格模式下都不会溢出内芯 */
 @supports (container-type: size) {
   .plaque { container-type: size; }
-  .plq-num, .board.is-grid .plq-num { font-size: 52cqh; }
+  /* padding 用 cqh 而不是 em：这里的 cqh 就是匾高的 1%，39cqh/23cqh 是
+     "标签下沿 40.8% → 金雕上沿 81.8%" 这条净空的中线位置，换算成 em 会有零点几的误差。 */
+  .plq-num, .board.is-grid .plq-num {
+    font-size: 44cqh;
+    padding: 39cqh 0 23cqh;
+    /* 两层都要给值：只写一个会被复制到两层，续色层会被缩到窄带里、完全被渐变层盖住 */
+    background-size: 100% 38cqh, 100% 100%;
+    background-position: 0 39cqh, 0 0;
+  }
   .plq-lab, .board.is-grid .plq-lab { font-size: clamp(12px, 7.2cqh, 34px); }
-  .plaque.idle .plq-num { font-size: 9.4cqh; }
+  .plaque.idle .plq-num { font-size: 9.4cqh; padding: 0; }
 }
