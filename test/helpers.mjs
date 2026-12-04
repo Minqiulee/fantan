@@ -58,6 +58,8 @@ export const ADMIN_USERNAME = 'admin';
 export const ADMIN_PASSWORD = 'test-admin-pw';
 export const PLAYER_PASSWORD = 'test-player-pw';
 
+/** 员工 token 缓存（按实例）。scan() 需要「员工开始本局」才能登记成功。 */
+const staffTokenCache = new WeakMap();
 /**
  * 测试库连接串。**必须**由 test/run.mjs 注入（它会起临时容器并算好端口）。
  * 不设默认值：宁可报错，也不要让测试误连到开发库上执行 DROP SCHEMA。
@@ -162,6 +164,21 @@ export async function startServer({ port, databaseUrl: dbUrl = databaseUrl(), en
     base,
     port: listenPort,
     get log() { return log; },
+    /**
+     * 模拟实例**崩溃**：SIGKILL，不给优雅退出的机会。
+     *
+     * 与 stop() 的区别是本文件里最要紧的一处：stop 走 SIGTERM，进程还有机会
+     * 收尾（关连接、落盘）；而 OOM、机器被回收、网络分区都是「没有遗言」。
+     * 带归属的方案（presence 记 instanceId）在这里就会露馅 —— 崩溃实例的玩家
+     * 没人接手。用例必须用 crash() 才能测出这一点。
+     */
+    async crash() {
+      if (exited) return;
+      const done = new Promise((resolve) => child.once('exit', resolve));
+      child.kill('SIGKILL');
+      await done;
+      exited = true;
+    },
     async stop() {
       if (exited) return;
       const done = new Promise((resolve) => child.once('exit', resolve));
@@ -326,12 +343,30 @@ export async function scanWithDevice(api, sid, ut, content, deviceId, seatNo) {
   return api.post('/api/scan', { sid, ut, content, deviceId: binding.deviceId });
 }
 
+/** 用管理员登录并缓存 token（scan 自动开本局用）。 */
+async function adminTokenFor(api) {
+  if (staffTokenCache.has(api)) return staffTokenCache.get(api);
+  const r = await api.post('/api/staff-login', { username: ADMIN_USERNAME, password: ADMIN_PASSWORD });
+  const tk = r.body && r.body.token;
+  if (tk) staffTokenCache.set(api, tk);
+  return tk;
+}
+
 export function scan(api, sid, ut, content) {
-  return scanWithDevice(api, sid, ut, content).then((r) => {
+  return scanWithDevice(api, sid, ut, content).then(async (r) => {
     // 场次被重建 / 席位被清掉时，重新走一遍选座（测试文件之间会 DROP SCHEMA）
     if (r.body && r.body.code === 'seat_required') {
       deviceSeats.delete(sid + '|' + content);
       return scanWithDevice(api, sid, ut, content);
+    }
+    // 本局还没开始（员工端没点「开始本局」）：玩家端此时不能登记。
+    // 绝大多数用例验证的是登记之后的语义，这里替员工把开局补上再重试一次。
+    if (r.body && r.body.code === 'round_not_started') {
+      const tk = await adminTokenFor(api);
+      if (tk) {
+        await startRound(api, tk, sid);
+        return scanWithDevice(api, sid, ut, content);
+      }
     }
     return r;
   });
@@ -348,6 +383,13 @@ export function confirm(api, token, sid, number) {
 
 export function resetRound(api, token, sid) {
   return api.post('/api/reset', { token, sid });
+}
+
+/** 员工端点「开始本局」：玩家端从奖品页放行到提交预测的唯一信号。
+ *  大多数用例只关心「登记 → 提交 → 开奖」，不关心等待态，所以 scan() 会在
+ *  被 round_not_started 挡住时自动补这一下（见下面的 ensureStarted）。 */
+export function startRound(api, token, sid) {
+  return api.post('/api/start', { token, sid });
 }
 
 export function summary(api, token, query = '') {

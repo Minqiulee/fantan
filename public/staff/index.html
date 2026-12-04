@@ -100,6 +100,16 @@
     <div class="plist" id="playerList"></div>
   </div>
 
+  <!-- 开局控制：本局未开始时，玩家登录后都停在奖品页等待，只有这里能放行 -->
+  <div class="card" id="cardStart">
+    <h2 data-i18n="startTitle">开始本局</h2>
+    <div class="start-row">
+      <button class="btn gold" id="startBtn" data-i18n="startRound">开始本局</button>
+      <div class="start-state" id="startState"></div>
+    </div>
+    <div class="hint" data-i18n="startHint">点击后，所有已登录玩家会同时进入提交预测，倒计时统一从这一刻开始。</div>
+  </div>
+
   <!-- 待录入：录入并确认数字 -->
   <div class="card" id="cardInput">
     <h2 data-i18n="inputTitle">录入本轮数字</h2>

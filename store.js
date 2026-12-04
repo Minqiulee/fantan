@@ -290,6 +290,25 @@ function createStore({ db, pubsub = null, logger = console, ttlMs = CACHE_TTL_MS
   function forget(sid) {
     cache.delete(sid);
   }
+
+  /* ---------- 玩家在场心跳（直通 db，不走缓存、不参与版本号） ----------
+   * 心跳是高频小写，走 mutate 会把整场快照写一遍；而它也不影响场次版本，
+   * 不该触发 SSE 广播。所以这里只做转发，判定逻辑全部在 server 的 sweepPresence。 */
+  const touchPresence = (sid, pid, at) => db.touchPresence(sid, pid, at);
+  const touchPresenceMany = (sid, pids, at) => db.touchPresenceMany(sid, pids, at);
+  const presenceSince = (sid, since) => db.presenceSince(sid, since);
+  const clearPresence = (sid) => db.clearPresence(sid);
+  const sweepPresenceRows = (before) => db.sweepPresenceRows(before);
+
+  /**
+   * 还有心跳证据的场次列表（最近 windowMs 内出现过心跳）。
+   * 巡检靠它知道「哪些场次可能有人在场」—— 这个信息必须来自共享存储，
+   * 否则只有「本地有人连着」的场次会被巡检，另一台实例上的人都漏判。
+   */
+  async function activePresenceSids(since) {
+    return db.activePresenceSids(since);
+  }
+
   return {
     on: (event, fn) => emitter.on(event, fn),
     load,
@@ -299,6 +318,12 @@ function createStore({ db, pubsub = null, logger = console, ttlMs = CACHE_TTL_MS
     applyRemote,
     resync,
     forget,
+    touchPresence,
+    touchPresenceMany,
+    presenceSince,
+    clearPresence,
+    sweepPresenceRows,
+    activePresenceSids,
     /**
      * 缓存运行态。cached 是当前条目数，capacity 是上限：
      * cached 长期贴着 capacity、evictions 持续上涨，说明上限给小了；

@@ -104,8 +104,15 @@
   .btn.gold { background:linear-gradient(135deg,var(--gold),var(--gold-deep)); color:#3a2500; }
   .btn.warn { background:linear-gradient(135deg,#f87171,#e5484d); }
 
-  .stats { display:flex; gap:12px; margin-top:16px; width:100%; }
-  .stats .st { flex:1; text-align:center; padding:12px 6px; border-radius:14px;
+  /* 开局控制：开始本局按钮 + 一行状态说明 */
+  .start-row { display:flex; align-items:center; gap:12px; margin-top:4px; }
+  .start-row .btn { margin-top:0; flex:1; }
+  .start-state { flex:none; font-size:12.5px; font-weight:700; letter-spacing:.5px;
+    padding:7px 12px; border-radius:99px; white-space:nowrap;
+    background:rgba(255,255,255,.06); border:1px solid var(--card-border); color:var(--muted); }
+  .start-state.on { background:rgba(95,211,154,.12); border-color:rgba(95,211,154,.5); color:#5fd39a; }
+
+  .stats { display:flex; gap:12px; margin-top:16px; width:100%; }  .stats .st { flex:1; text-align:center; padding:12px 6px; border-radius:14px;
     background:rgba(0,0,0,.25); border:1px solid var(--card-border); }
   .stats .st .n { font-size:26px; font-weight:800; color:var(--gold); }
   .stats .st .t { font-size:12px; color:var(--muted); margin-top:3px; }

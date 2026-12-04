@@ -14,7 +14,7 @@ import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   startServer, makeClient, login, unlock, resetSchema, databaseUrl,
-  joinSeat, newDeviceId, memberRef, ADMIN_PASSWORD, PLAYER_PASSWORD
+  joinSeat, newDeviceId, memberRef, startRound, ADMIN_PASSWORD, PLAYER_PASSWORD
 } from './helpers.mjs';
 
 let server;
@@ -177,6 +177,7 @@ test('加入必须选具体席位；占用、越界、重复加入都有确定�
 
 test('扫码必须在已选席位的设备上；会员与席位一一对应', async () => {
   const { sid, ut } = await createSession(4);
+  assert.equal((await startRound(api, token, sid)).body.ok, true);
 
   const d1 = newDeviceId();
   const d2 = newDeviceId();
@@ -232,6 +233,7 @@ test('扫码必须在已选席位的设备上；会员与席位一一对应', as
 
 test('换轮次保留已绑定席位，只清本轮会员', async () => {
   const { sid, ut } = await createSession(2);
+  assert.equal((await startRound(api, token, sid)).body.ok, true);
   const d1 = newDeviceId();
   const d2 = newDeviceId();
 
@@ -246,15 +248,25 @@ test('换轮次保留已绑定席位，只清本轮会员', async () => {
   const reset = await api.post('/api/reset', { token, sid });
   assert.equal(reset.status, 200, JSON.stringify(reset.body));
 
-  let seats = await seatsOf(sid, ut, d1);
-  assert.equal(seats.body.mySeat, 1, 'reset 后设备仍绑定原席位');
-  assert.deepEqual(seats.body.seats.map((x) => x.occupied), [true, true]);
-  assert.equal(seats.body.seatCount, 2, '席位配置不受 reset 影响');
-
+  // 新一轮回到「未开始」：先确认名单已清空，再验证「开局前可登记但无窗口」
   const state = await api.get('/api/state?sid=' + encodeURIComponent(sid)
     + '&ut=' + encodeURIComponent(ut));
   assert.equal(state.body.players.length, 0, '新一轮名单清空');
   assert.equal(state.body.mySeat, null, '没登记就没有 mySeat');
+  assert.equal(state.body.started, false, '新一轮回到未开始');
+
+  const beforeStart = await scanOn(sid, ut, 'R1', d1);
+  assert.equal(beforeStart.status, 200, '开局前可以登记：' + JSON.stringify(beforeStart.body));
+  const preState = await api.get('/api/state?sid=' + encodeURIComponent(sid)
+    + '&ut=' + encodeURIComponent(ut) + '&pid=' + encodeURIComponent(memberRef('R1')));
+  assert.equal(preState.body.started, false);
+  assert.equal(preState.body.me.bet, null, '开局前没有下注窗口');
+  assert.equal((await startRound(api, token, sid)).body.ok, true);
+
+  let seats = await seatsOf(sid, ut, d1);
+  assert.equal(seats.body.mySeat, 1, 'reset 后设备仍绑定原席位');
+  assert.deepEqual(seats.body.seats.map((x) => x.occupied), [true, true]);
+  assert.equal(seats.body.seatCount, 2, '席位配置不受 reset 影响');
 
   // 不带 seatNo 重新加入：服务端按 deviceId 找回原席位，不需要重新选
   const rejoin = await joinSeat(api, sid, ut, undefined, d1);

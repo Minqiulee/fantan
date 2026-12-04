@@ -6,6 +6,7 @@
   var sid = '';                 // 当前归属的场次（服务端 token 绑定为准，这里保存一份用于渲染）
   var sessions = [];            // 场次列表（员工视角，含已关闭）
   var state = null, selNum = null, confirming = false;
+  var starting = false;         // 「开始本局」请求在途（防连点）
   var picking = false;          // 是否展开「选择场次」（与玩家端同一套交互）
   var loggedIn = false;         // 是否已通过员工登录（控制顶栏入口显隐）
   var me = { username: '', role: 'staff', displayName: '' }; // 当前登录账号（决定管理入口可见）
@@ -343,6 +344,15 @@
     $('cardInput').classList.toggle('hidden', locked);
     $('cardLocked').classList.toggle('hidden', !locked);
 
+    // 开局卡：本局未开始 / 已开始各一种表现；已开奖则整卡收起（这一局结束了）
+    var started = !!s.started;
+    $('cardStart').classList.toggle('hidden', locked);
+    $('startBtn').disabled = locked || started || starting;
+    $('startBtn').textContent = started ? t('startRoundDone') : t('startRound');
+    var stEl = $('startState');
+    stEl.textContent = started ? t('startStateOn') : t('startStateOff');
+    stEl.className = 'start-state' + (started ? ' on' : '');
+
     // 人数以服务端 counts 为准：只算在场玩家，与大屏同一份快照、同一口径。
     var reg = (s.counts && s.counts.total != null) ? s.counts.total : s.players.length;
     var pred = (s.counts && s.counts.submitted != null)
@@ -612,6 +622,45 @@
     } finally {
       confirming = false;
     }
+  });
+
+  /* ---------- 开始本局 ----------
+   * 这是玩家端唯一的放行信号：点击后所有已登录且停在奖品页的玩家统一切到提交预测，
+   * 倒计时从这一刻起算（服务端把全场玩家的起点改成 same 一刻）。
+   * 幂等：服务端对已开始的局只返回 already，前端不重复弹确认。 */
+  $('startBtn').addEventListener('click', async function () {
+    if (starting || !state || state.locked || state.started) return;
+    var sure = await confirmModal({
+      type: 'plain',
+      title: t('modalStartTitle'),
+      body: t('modalStartBody'),
+      okText: t('modalStartOk'),
+      cancelText: t('modalCancelText')
+    });
+    if (!sure) return;
+    starting = true;
+    $('startBtn').disabled = true;
+    postJson('/api/start', { token: token, sid: sid }).then(function (d) {
+      starting = false;
+      if (d && d.ok) {
+        toast(t('toastRoundStarted', { round: d.round }), 'ok');
+        poll();
+        return;
+      }
+      starting = false;
+      if (d && d.code === 'unauthorized') { forceLogout(); return; }
+      if (d && d.code === 'round_locked') {
+        toast(t('errRoundAlreadyLocked'), 'err');
+        poll();
+        return;
+      }
+      $('startBtn').disabled = false;
+      toast(window.I18N.errCode(d && d.code, d) || t('errOpFailed'), 'err');
+    }).catch(function () {
+      starting = false;
+      $('startBtn').disabled = false;
+      toast(t('errNetRetry'), 'err');
+    });
   });
 
   $('resetBtn').addEventListener('click', async function () {

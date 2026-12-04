@@ -292,13 +292,65 @@ async function initAuditTable(p) {
 }
 
 /**
+ * 建表互斥锁的 advisory lock key（任意固定大整数，只要全项目唯一即可）。
+ * 取 'OEINITDB' 的 ASCII 拼成一个 64 位整数，避免与别处随手取的 key 撞车。
+ */
+const INIT_DB_LOCK_KEY = 0x4f45494e4954; // 'OEINIT'
+
+/**
+ * 拿到建表锁后执行 fn，结束（含异常）自动释放。
+ *
+ * 为什么需要它：`CREATE TABLE IF NOT EXISTS` **不是原子操作**。多个实例同时冷启动时，
+ * 它们都先查「表不存在」、再一起去建，其中一个会在系统目录
+ * （pg_type / pg_class 的唯一索引）上撞车：
+ *   duplicate key value violates unique constraint "pg_type_typname_nsp_index"
+ * 这是实测结果，不是理论推测：4 个实例同时启动，5 轮里每轮都有 3 个起不来。
+ * 在 Fly 的 `auto_start_machines = true` 下，冷启动并发是常态，等于每次扩容都在掷骰子。
+ *
+ * 两个实现要点：
+ *   1. **必须用会话级锁**（pg_advisory_lock）而不是事务级（pg_advisory_xact_lock）：
+ *      建表不包在事务里（每条 DDL 自身隐式提交），事务级锁一出事务就没了。
+ *   2. **必须独占一条连接**：advisory lock 属于「会话」，而池里的连接是共享的 ——
+ *      从池里借、用完还回去，锁可能还挂在一条正在被别人使用的连接上。
+ *      所以这里取一个专属 client，用完即还。
+ *
+ * 锁是「等」而不是「跳过」：并发启动时，后来的实例排队等前一个建完，
+ * 然后它那一轮 CREATE ... IF NOT EXISTS 全部命中「已存在」，什么也不做。
+ * 单实例启动时这条锁没人竞争，代价是两次极轻的往返。
+ */
+async function withInitLock(fn) {
+  const client = await getPool().connect();
+  try {
+    await client.query('SELECT pg_advisory_lock($1)', [INIT_DB_LOCK_KEY]);
+    try {
+      return await fn(client);
+    } finally {
+      // 释放失败不影响结果：连接归还/关闭时 Postgres 会自动释放该会话的锁
+      await client.query('SELECT pg_advisory_unlock($1)', [INIT_DB_LOCK_KEY]).catch(() => {});
+    }
+  } finally {
+    client.release();
+  }
+}
+
+/**
  * 幂等建表：首次启动时创建全部表、索引与归档触发器，已存在则跳过。
  * 只保证「表结构存在」；加列由 ADD COLUMN IF NOT EXISTS 幂等补齐，不做数据回填。
  * 所有时间戳统一存毫秒（BIGINT），与 state 里的 Date.now() 语义一致。
+ *
+ * 整段在 advisory lock 内执行：多实例同时冷启动时串行建表，见 withInitLock。
  */
 async function initDb() {
-  const p = getPool();
+  return withInitLock((client) => initDbUnlocked(client));
+}
 
+/** 真正的建表逻辑。**只在持有 INIT_DB_LOCK 时调用**。
+ *
+ *  用加锁的那条连接执行 DDL（而不是另借一条池连接）：
+ *  advisory lock 绑定的是会话，「持锁的会话在建表」这件事才是一句完整的话。
+ *  从池里另拿一条连接去建，锁就只约束了「谁进了这段代码」，没有约束「谁在改表结构」——
+ *  一旦有人绕开 initDb 直接建表，锁就形同虚设。 */
+async function initDbUnlocked(p) {
   // 场次表
   await p.query(`
     CREATE TABLE IF NOT EXISTS game_session (
@@ -340,10 +392,13 @@ async function initDb() {
       locked_at  BIGINT,                    -- 锁定时间戳（毫秒）
       locked_by  TEXT NOT NULL DEFAULT '',  -- 锁定人账号（null/空 = 未知/历史数据）
       rule_version INTEGER                  -- 本轮所用规则版本（reset 时重绑最新版；null = 版本化之前的历史行）
+      ,started_at  BIGINT                   -- 本局开始时间（员工端「开始本局」那一刻；null = 尚未开始）
     );
   `);
   // 已有库补列：规则版本是后加的，老库里没有这一列
   await p.query('ALTER TABLE round ADD COLUMN IF NOT EXISTS rule_version INTEGER;');
+  // 同样补列：开本局的放行时间戳（老场次为 null，视为「未开始」，玩家端停在奖品页等待）
+  await p.query('ALTER TABLE round ADD COLUMN IF NOT EXISTS started_at BIGINT;');
 
   // 玩家表：一场内一个玩家一行
   //   id        = 会员号的盲索引（ref），不是会员号本身
@@ -485,6 +540,32 @@ async function initDb() {
     );
   `);
 
+  // 玩家在场心跳：多实例下「谁还活着」的唯一共享口径。
+  //
+  // 用 UNLOGGED 而不是普通表：这份数据是**可重建的派生状态**，不是业务事实。
+  //   - 玩家真实的在场事实 = 他的 SSE 连接有没有心跳写成功；这张表只是它的镜像
+  //   - 崩溃恢复（崩溃后 PostgreSQL 会 TRUNCATE 所有 unlogged 表）后表是空的，
+  //     后果只是「少判一轮离场」：下一批心跳进来又会填满，巡检等下一个周期照常工作
+  //   - 反过来，普通表每个心跳都要写 WAL 并 fsync，而心跳是整个系统写入最密的操作
+  //     （100 人 × 每 30 秒），为一份可重建的数据付持久化代价没有意义
+  //
+  // 只在「主库之外还有副本」时才有差异：副本上没有这张表，但它也不该有 ——
+  // 在场判定只发生在主库这一侧（巡检和写入都在应用进程里）。
+  //
+  // 本表不参与归档、对账、任何统计口径；它唯一的读者是 sweepPresence()。
+  await p.query(`
+    CREATE UNLOGGED TABLE IF NOT EXISTS player_presence (
+      session_id   TEXT   NOT NULL,       -- 所属场次
+      player_id    TEXT   NOT NULL,       -- 玩家 ref（与 player.id 同口径）
+      last_seen_at BIGINT NOT NULL,       -- 最后一次活跃证据时刻（毫秒）
+      PRIMARY KEY (session_id, player_id)
+    );
+  `);
+  // 巡检按「场次 + 时间窗」扫，主键前缀已经够用；再加一条按时间清理的索引
+  await p.query(
+    'CREATE INDEX IF NOT EXISTS idx_player_presence_seen ON player_presence (last_seen_at);'
+  );
+
   await p.query('CREATE INDEX IF NOT EXISTS idx_player_session ON player(session_id, registered_at);');
   await p.query('CREATE INDEX IF NOT EXISTS idx_round_session ON round(session_id);');
   await p.query('CREATE INDEX IF NOT EXISTS idx_session_status ON game_session(status, seq);');
@@ -519,6 +600,7 @@ function rowToSession(r) {
     number: r.round_number != null ? Number(r.round_number) : null,
     lockedAt: r.locked_at != null ? Number(r.locked_at) : null,
     lockedBy: r.locked_by || '',
+    startedAt: r.started_at != null ? Number(r.started_at) : null,
     // 规则随快照一起读出来（同一条 SQL 的 JOIN），调用方不需要再查一次、也不该缓存：
     // 规则版本不可变，而这条快照本来就是「这一次读库」的结果
     ruleVersion: r.rule_version != null ? Number(r.rule_version) : null,
@@ -585,7 +667,7 @@ const SNAPSHOT_SQL = `
   SELECT gs.session_id, gs.name, gs.status, gs.seq, gs.seat_count, gs.created_at, gs.closed_at,
          rv.version AS rule_version, rv.prizes AS rule_prizes, rv.bonus AS rule_bonus,
          st.version AS version,
-         r.round AS round_no, r.number AS round_number, r.locked_at, r.locked_by,
+         r.round AS round_no, r.number AS round_number, r.locked_at, r.locked_by, r.started_at,
          pl.j AS players, idt.j AS identities, stt.j AS seats
     FROM game_session gs
     LEFT JOIN session_state st ON st.session_id = gs.session_id
@@ -643,7 +725,7 @@ async function listSessionSummaries() {
   const r = await p.query(`
     SELECT gs.session_id, gs.name, gs.status, gs.seq, gs.seat_count, gs.created_at, gs.closed_at,
            rv.version AS rule_version,
-           st.version, r.round AS round_no, r.number AS round_number, r.locked_at, r.locked_by,
+           st.version, r.round AS round_no, r.number AS round_number, r.locked_at, r.locked_by, r.started_at,
            (SELECT count(*)::int FROM player p
              WHERE p.session_id = gs.session_id AND p.left_at IS NULL) AS player_count,
            (SELECT count(*)::int FROM session_seat ss
@@ -668,6 +750,7 @@ async function listSessionSummaries() {
     number: x.round_number != null ? Number(x.round_number) : null,
     lockedAt: x.locked_at != null ? Number(x.locked_at) : null,
     lockedBy: x.locked_by || '',
+    startedAt: x.started_at != null ? Number(x.started_at) : null,
     ruleVersion: x.rule_version != null ? Number(x.rule_version) : null,
     playerCount: Number(x.player_count || 0),
     version: x.version != null ? Number(x.version) : 1
@@ -862,13 +945,15 @@ async function commitSnapshot(sessionId, expectedVersion, session) {
     );
 
     await client.query(
-      `INSERT INTO round (session_id, round, number, locked_at, locked_by, rule_version)
-       VALUES ($1,$2,$3,$4,$5,$6)
+      `INSERT INTO round (session_id, round, number, locked_at, locked_by, rule_version, started_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7)
        ON CONFLICT (session_id) DO UPDATE SET
          round=EXCLUDED.round, number=EXCLUDED.number, locked_at=EXCLUDED.locked_at,
-         locked_by=EXCLUDED.locked_by, rule_version=EXCLUDED.rule_version`,
+         locked_by=EXCLUDED.locked_by, rule_version=EXCLUDED.rule_version,
+         started_at=EXCLUDED.started_at`,
       [session.id, session.round, session.number, session.lockedAt, session.lockedBy || '',
-        session.ruleVersion != null ? Number(session.ruleVersion) : null]
+        session.ruleVersion != null ? Number(session.ruleVersion) : null,
+        session.startedAt != null ? Number(session.startedAt) : null]
     );
 
     // 席位：与轮次同一个事务、同一把版本锁。
@@ -1456,6 +1541,77 @@ async function throttleClear(key) {
 
 
 /* ============================================================
+ * 玩家在场心跳（player_presence，UNLOGGED）
+ * ------------------------------------------------------------
+ * 「谁还活着」必须有一个跨实例共享的答案，否则每台实例只能看到
+ * 自己那张连接表，巡检就会互相把对方的人判离场（见
+ * docs/multi-instance-presence-fix.md §1.2，已实测复现）。
+ *
+ * 写入策略：调用方按 PRESENCE_WRITE_INTERVAL_MS 节流（server.js），
+ * 这里只保证「一笔写、不倒退」：
+ *   - UPSERT 单行，不碰整场快照（commitSnapshot 每次要写整场 JSON，差两个数量级）
+ *   - WHERE last_seen_at < EXCLUDED.last_seen_at：乱序到达的旧时间戳盖不掉新的
+ * ============================================================ */
+
+/** 记一次活跃。upsert，乱序不倒退。 */
+async function touchPresence(sessionId, playerId, at = Date.now()) {
+  if (!sessionId || !playerId) return;
+  await getPool().query(
+    `INSERT INTO player_presence (session_id, player_id, last_seen_at)
+     VALUES ($1, $2, $3)
+     ON CONFLICT (session_id, player_id) DO UPDATE SET last_seen_at = EXCLUDED.last_seen_at
+     WHERE player_presence.last_seen_at < EXCLUDED.last_seen_at`,
+    [sessionId, playerId, at]
+  );
+}
+
+/** 批量写。一次往返写完整批，避免巡检/心跳抖动时逐个往返。 */
+async function touchPresenceMany(sessionId, playerIds, at = Date.now()) {
+  const ids = Array.from(new Set((playerIds || []).filter(Boolean)));
+  if (!sessionId || !ids.length) return;
+  await getPool().query(
+    `INSERT INTO player_presence (session_id, player_id, last_seen_at)
+     SELECT $1, x, $3 FROM unnest($2::text[]) AS x
+     ON CONFLICT (session_id, player_id) DO UPDATE SET last_seen_at = EXCLUDED.last_seen_at
+     WHERE player_presence.last_seen_at < EXCLUDED.last_seen_at`,
+    [sessionId, ids, at]
+  );
+}
+
+/** 该场次里 last_seen_at >= since 的玩家（= 还有活跃证据的人）。返回 Map<pid, at>。 */
+async function presenceSince(sessionId, since) {
+  const r = await getPool().query(
+    'SELECT player_id, last_seen_at FROM player_presence WHERE session_id = $1 AND last_seen_at >= $2',
+    [sessionId, since]
+  );
+  const m = new Map();
+  for (const row of r.rows) m.set(row.player_id, Number(row.last_seen_at));
+  return m;
+}
+
+/** 场次关闭 / 换轮次时清空。切轮次必须清：新一轮的人是新登记的，旧心跳不该继承。 */
+async function clearPresence(sessionId) {
+  if (!sessionId) return;
+  await getPool().query('DELETE FROM player_presence WHERE session_id = $1', [sessionId]);
+}
+
+/** 清掉过期行（只保留最近 timeoutMs 内的），防止长期运行后表无限长。 */
+async function sweepPresenceRows(before) {
+  const r = await getPool().query('DELETE FROM player_presence WHERE last_seen_at < $1', [before]);
+  return r.rowCount || 0;
+}
+
+/** 最近 since 之后还有心跳的场次（去重）。巡检靠它识别候选场次。 */
+async function activePresenceSids(since) {
+  const r = await getPool().query(
+    'SELECT DISTINCT session_id FROM player_presence WHERE last_seen_at >= $1',
+    [since]
+  );
+  return r.rows.map((x) => x.session_id);
+}
+
+
+/* ============================================================
  * 操作日志（append-only）
  * ------------------------------------------------------------
  * 只写不改：谁登入、谁切了场次、谁锁定了哪一轮、谁导出了哪份对账。
@@ -1714,6 +1870,14 @@ module.exports = {
   throttleState,
   throttleFail,
   throttleClear,
+
+  // 玩家在场心跳
+  touchPresence,
+  touchPresenceMany,
+  presenceSince,
+  clearPresence,
+  sweepPresenceRows,
+  activePresenceSids,
 
   // 配置
   getConfig,

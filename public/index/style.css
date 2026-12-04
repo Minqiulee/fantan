@@ -417,6 +417,29 @@
   .bonus-desc { font-size:12.5px; color:var(--text); opacity:.86; margin-top:6px; line-height:1.6;
     white-space:pre-line; word-break:break-word; }
 
+  /* 奖品页（本局开始前）：四档全列 + 等待开始提示 */
+  .prize-list { display:flex; flex-direction:column; gap:9px; }
+  .prize-item {
+    padding:13px 14px; border-radius:13px;
+    background:linear-gradient(180deg, rgba(255,212,148,.10), rgba(112,18,24,.5));
+    border:1px solid rgba(240,198,130,.28);
+    box-shadow:inset 0 1px 0 rgba(255,225,160,.08);
+  }
+  .prize-item .pi-tier { font-size:11.5px; font-weight:800; letter-spacing:.5px;
+    color:var(--gold); opacity:.85; margin-bottom:5px; }
+  .prize-item .pi-title { font-size:16px; font-weight:900; color:var(--text);
+    line-height:1.35; word-break:break-word; }
+  .prize-item .pi-desc { font-size:12px; color:var(--muted); margin-top:5px; line-height:1.55;
+    white-space:pre-line; word-break:break-word; }
+  .prize-item.miss { background:linear-gradient(180deg, rgba(255,255,255,.04), rgba(64,8,12,.45));
+    border-color:rgba(240,198,130,.20); }
+  .prize-item.miss .pi-tier { color:var(--muted); }
+  .prize-wait { margin-top:16px; padding-top:16px; text-align:center;
+    border-top:1px dashed rgba(240,198,130,.24); }
+  .prize-wait .spinner { width:34px; height:34px; margin:0 auto 10px; }
+  .prize-wait .pw-main { font-size:15px; font-weight:800; letter-spacing:.5px; }
+  .prize-wait .hint { margin-top:6px; }
+
   /* Toast */
   #toast { position:fixed; left:50%; bottom:calc(26px + env(safe-area-inset-bottom)); transform:translateX(-50%) translateY(20px);
     background:rgba(34,6,8,.96); border:1px solid rgba(240,198,130,.34); color:var(--text);

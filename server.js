@@ -124,7 +124,11 @@ const BET_WINDOW_MS = (() => {
 const BET_GRACE_MS = 800;
 const AUTO_SUBMIT_TICK_MS = 1000;
 
-/** 玩家本轮的下注窗口；登记时没有记起点（历史行）返回 null，按老行为不限时。 */
+/** 玩家本轮的下注窗口；登记时没有记起点（历史行）返回 null，按老行为不限时。
+ *
+ * betStartedAt 的语义是「本局开始的时刻」：员工端点「开始本局」时会把全场玩家的起点
+ * 统一改成那一刻（见 /api/start），新登记的玩家直接继承那一刻。所以这里不需要关心
+ * 是谁贡献的起点，一律按「起点 + 窗口」算。 */
 function betWindowOf(player, now = Date.now()) {
   if (!player || player.betStartedAt == null) return null;
   const startedAt = Number(player.betStartedAt);
@@ -233,6 +237,7 @@ function cacheMaxEntries() {
  * {
  *   id, name, seq, status: 'open'|'closed', createdAt, closedAt,
  *   round, number, lockedAt,           // 场次内轮次状态（number 非 null 即已锁定）
+ *   startedAt,                         // 本局开始时间（员工端「开始本局」，null = 尚未开始）
  *   ruleVersion,                       // 当前这一轮绑定的规则版本（奖品 + 特殊数字，reset 时重绑）
  *   players: { [pid]: {...} },         // 本场次本轮的玩家
  *   identities: { [pid]: {...} },      // 本场次跨轮身份档案
@@ -257,6 +262,7 @@ function publicSessionList(list) {
     name: s.name,
     round: s.round,
     locked: s.number != null,
+    started: s.startedAt != null,
     seatCount: s.seatCount,
     seatOccupied: s.seatOccupied
   }));
@@ -271,6 +277,7 @@ function staffSessionList(list) {
     status: s.status,
     round: s.round,
     locked: s.number != null,
+    started: s.startedAt != null,
     players: s.playerCount,
     seatCount: s.seatCount,
     seatOccupied: s.seatOccupied,
@@ -293,6 +300,96 @@ function defaultSessionIdOf(list) {
  *  client = { res, pid, view, lastVersion, heartbeat, closed }。
  *  广播只在组内进行，不同场次的客户端互不可见。 */
 const sseClients = new Map();
+
+/* ---------------- 在场心跳（异常退出的兜底离场）----------------
+ *
+ * 正常离开走 /api/leave（pagehide + sendBeacon）。但「杀进程 / 手机没电 / 切飞行模式」
+ * 不会触发 pagehide，beacon 也可能不发出：这些玩家会一直留在名单里，
+ * 员工端人数虚高、席位显示被占用但人已经走了。
+ *
+ * 这里不看谁「说了要走」，只看谁「还在」：pid -> 最后活跃时刻。
+ *   - SSE 长连接建立/心跳写成功 = 活着
+ *   - 该玩家的任何写请求（扫/选/提交/续期）= 活着
+ * 超过 PRESENCE_TIMEOUT_MS 没有任何证据，就按离开处理（写 leftAt，与主动离开同一语义）。
+ *
+ * 活跃证据**落库**（player_presence，UNLOGGED），不放进程内存：
+ * 放内存时每台实例只看得见自己的连接，巡检却要扫全名单，于是 A 会拿
+ * 「本地没有他的证据」把连在 B 上的玩家判离场，B 对称地清掉 A 的人 ——
+ * 两边互杀、名单清零（实测复现，见 docs/multi-instance-presence-fix.md）。
+ * 判定必须发生在共享存储上，答案才不会随「谁在哪台机器」变化。
+ *
+ * 只清「本轮未锁定」的玩家：锁定即名单冻结，结果表和归档已按那一刻算完（与 /api/leave 同一口径）。
+ */
+const PRESENCE_TIMEOUT_MS = (() => {
+  const n = Number(process.env.PRESENCE_TIMEOUT_MS);
+  return Number.isFinite(n) && n >= 5000 ? Math.floor(n) : 90 * 1000;
+})();
+const PRESENCE_SWEEP_MS = Math.max(2000, Math.floor(PRESENCE_TIMEOUT_MS / 6));
+
+const SSE_HEARTBEAT_MS = 15000; // 心跳间隔：15 秒发一次，防止代理/浏览器超时断开
+
+/* 超时必须明显大于 SSE 心跳周期，否则「只挂着 SSE、不轮询」的玩家必然被误判：
+ * 他的唯一证据就是心跳，两个心跳之间如果超过超时窗，巡检就会在中途把他清掉。
+ * 默认 90s vs 15s 有 6 倍余量，够用；但测试里把它压到 5s 就会踩线 ——
+ * 这里不拒绝启动（压测短超时是合理需求），只明确警告。
+ * 判定窗口内至少要落 2 个心跳点才算安全。 */
+if (PRESENCE_TIMEOUT_MS < SSE_HEARTBEAT_MS * 2) {
+  console.warn('[presence] PRESENCE_TIMEOUT_MS=' + PRESENCE_TIMEOUT_MS
+    + 'ms 低于 SSE 心跳周期（' + SSE_HEARTBEAT_MS + 'ms）的 2 倍：'
+    + '只挂着 SSE 且不轮询的玩家可能被误判离场');
+}
+
+/**
+ * 心跳写库的节流间隔。
+ *
+ * 一次心跳一行 UPSERT 并不贵，但玩家端每隔几秒就会发一次带 pid 的 state，
+ * 全场 100 人叠起来就是每秒几十次单行写 —— 而 PRESENCE_TIMEOUT_MS 是 90 秒，
+ * 30 秒的精度对「人还在不在」完全够用。节流窗口取超时的三分之一，
+ * 保证最坏情况下也有大约三个证据点落在超时窗内。
+ */
+const PRESENCE_WRITE_INTERVAL_MS = (() => {
+  const n = Number(process.env.PRESENCE_WRITE_INTERVAL_MS);
+  if (Number.isFinite(n) && n >= 200) return Math.floor(n);
+  // 默认值必须明显小于 **SSE 心跳周期**（15s），否则写入节奏被心跳周期锁死：
+  // 证据点的密度 = min(节流窗口, 心跳周期)。窗口开到 15s 以上，就等于每个心跳
+  // 都被上一跳挡掉，表里只剩「建连那一刻」一个点（实测踩过：6.5 秒后 last_seen 不动）。
+  // 取 min(超时/3, 心跳/2)，两种情况都保证超时窗内至少有 2~3 个证据点。
+  const byTimeout = Math.floor(PRESENCE_TIMEOUT_MS / 3);
+  const byHeartbeat = Math.floor(SSE_HEARTBEAT_MS) / 2;
+  return Math.max(1000, Math.floor(Math.min(byTimeout, byHeartbeat)));
+})();
+
+/** 进程内「上次已写库」的时刻，仅用于节流判断，不是判定依据。
+ *  pid key 带上 sid，避免不同场次的同名 ref 互相压掉。 */
+const presenceWrittenAt = new Map();
+/** 写失败的 key 下次直接重试，别让一次抖动吃掉整段证据。 */
+const presenceWriteFailed = new Set();
+
+function presenceKey(sid, pid) { return sid + '\u0000' + pid; }
+
+/**
+ * 记一次活跃证据：本玩家的心跳 / 写请求。
+ *
+ * 节流写库，fire-and-forget —— 心跳不能阻塞请求处理，写失败也只是
+ * 少一个证据点，下一个周期会补上。真正「还连着」的强证据是本地 SSE，
+ * 巡检会额外豁免它们（见 sweepPresence），所以这里失败不影响正确性。
+ */
+function touchPresence(sid, pid) {
+  if (!sid || !pid) return;
+  const key = presenceKey(sid, pid);
+  const now = Date.now();
+  const last = presenceWrittenAt.get(key);
+  if (!presenceWriteFailed.has(key) && last != null && now - last < PRESENCE_WRITE_INTERVAL_MS) return;
+
+  presenceWrittenAt.set(key, now);
+  presenceWriteFailed.delete(key);
+  store.touchPresence(sid, pid, now).catch((e) => {
+    presenceWrittenAt.delete(key);
+    presenceWriteFailed.add(key);
+    console.error('[presence] 心跳写库失败 sid=' + sid + ' pid=' + String(pid).slice(0, 12) + ':',
+      e && e.message ? e.message : e);
+  });
+}
 
 /**
  * 单条连接允许堆积的待发字节上限。
@@ -678,6 +775,131 @@ async function sweepAutoSubmit() {
   }
 }
 
+/**
+ * 重启后补心跳起点（含数据库崩溃恢复后的重启）。
+ *
+ * 为什么要单独一段：player_presence 是 UNLOGGED 表，Postgres 崩溃恢复会把它清空
+ * （已实测：日志出现 "was not properly shut down; automatic recovery in progress"，
+ * 恢复后表里 0 行）。而 store 的快照在 player 行里，玩家本身还在场 ——
+ * 于是「人还在、证据没了」，下一轮巡检会把全场判离场。
+ *
+ * 处理方式：给所有「未锁定轮次、仍在场」的玩家写一条当下时间的心跳。
+ * 这不是掩盖问题，而是把起点重新对齐到「现在」—— 真的已经走了的人
+ * （浏览器关了、再也不会有心跳）在一个超时窗后照样被清掉，兜底并未失效。
+ *
+ * 只在启动时跑一次，代价是每个进行中场次一次批量 UPSERT。
+ */
+async function reseedPresence() {
+  const list = await store.list();
+  let seeded = 0;
+  for (const item of list) {
+    if (item.status !== 'open') continue;
+    if (item.number != null) continue;          // 已锁定：名单冻结，不会判离场
+    const s = await store.load(item.id, { fresh: true });
+    if (!s || s.status !== 'open' || s.number != null) continue;
+    const pids = Object.values(s.players || {})
+      .filter((p) => p.leftAt == null)
+      .map((p) => p.id);
+    if (!pids.length) continue;
+    await store.touchPresenceMany(s.id, pids, Date.now());
+    seeded += pids.length;
+  }
+  if (seeded) console.log('[presence] 重启后为 ' + seeded + ' 名在场玩家补记心跳起点');
+}
+
+/** 心跳巡检：把「长时间没有任何活跃证据」的在场玩家置为离开。
+ *  与 /api/leave 的区别只在触发方式：那边是玩家自己说走，这边是没人应声。
+ *  落库语义完全相同（写 leftAt，不删行），所以归档、名单、人数口径都不用改。
+ *
+ *  **判定只看库**（player_presence，跨实例共享），不看本地内存：
+ *  本地内存只能回答「连在这台机器上的玩家活不活」，而这里要回答的是
+ *  「全场所有玩家活不活」—— 用本地数据去回答后者，就是误判的来源。
+ *
+ *  起点从「登记时刻」算，不是从「第一次被记录」算：
+ *  登记本身走 /api/scan，不经过 /api/state，所以刚扫完码的人也没有心跳行。
+ *  如果只扫 player_presence，这批人永远进不了候选（实测确实会漏），
+ *  兜底就形同虚设。所以这里以 session.players 为准扫一遍，取
+ *  max(心跳行, registeredAt) 作为最后一次证据。
+ *
+ *  候选场次 = 库里「最近还有心跳」的场次 ∪ 本地挂着 SSE 的场次。
+ *  前者让任意一台实例都能接管别的实例留下的玩家（崩溃场景），
+ *  后者兜住「刚建连、心跳还没来得及落库」的头几秒。 */
+async function sweepPresence() {
+  const now = Date.now();
+
+  let sids;
+  try {
+    sids = new Set(await store.activePresenceSids(now - PRESENCE_TIMEOUT_MS * 2));
+  } catch (e) {
+    // 读不到候选场次就本轮跳过：宁可晚一个周期清人，也不能靠本地数据瞎猜
+    console.error('[presence] 读取候选场次失败:', e && e.message ? e.message : e);
+    return;
+  }
+  for (const sid of sseClients.keys()) sids.add(sid);
+
+  for (const sid of sids) {
+    try {
+      // 本地还挂着 SSE 的玩家一律豁免：心跳写成功是最强的活证据，
+      // 而写库有节流（PRESENCE_WRITE_INTERVAL_MS），最近一段活跃可能还没落库。
+      // 读本地只让判定更保守（少清人），不会造成误清 —— 方向是对的。
+      const group = sseClients.get(sid);
+      const connected = new Set();
+      if (group) {
+        for (const c of group) if (c.pid) connected.add(c.pid);
+      }
+
+      // 心跳现状：只取超时窗内的行。窗口外的行等于「没有证据」，不用捞出来。
+      const beats = await store.presenceSince(sid, now - PRESENCE_TIMEOUT_MS);
+
+      const out = await store.mutate(sid, (s) => {
+        // 锁定即名单冻结：结果表与归档已经按锁定那一刻算完（与 /api/leave 同一口径）
+        if (s.number != null) return { skip: true, result: { count: 0, pids: [] } };
+        const pids = [];
+        for (const p of Object.values(s.players)) {
+          if (p.leftAt != null) continue;
+          if (connected.has(p.id)) continue;
+          // 最后一次证据 = max(心跳行, 登记时刻)。
+          // 从未有过心跳、也刚登记的人取 registeredAt，不会被一上来就判死。
+          const beat = beats.get(p.id);
+          const seen = Math.max(beat != null ? beat : 0, Number(p.registeredAt) || 0);
+          if (!seen) continue;
+          if (now - seen <= PRESENCE_TIMEOUT_MS) continue;
+          p.leftAt = now;
+          pids.push(p.id);
+        }
+        if (!pids.length) return { skip: true, result: { count: 0, pids } };
+        return { result: { count: pids.length, pids } };
+      });
+
+      if (out.notFound || !out.result || !out.result.count) continue;
+      // 离开者残留的草稿一并清掉：他不可能再来提交，留着只会被自动提交成一条
+      // 已离开玩家的记录（虽然归档会排除，但内存里没必要留）
+      const drops = [];
+      for (const pid of out.result.pids) {
+        const seq = draftSeqOf(sid, pid);
+        dropDraft(sid, pid);
+        drops.push({ pid, draft: null, seq });
+      }
+      publishDrafts(sid, drops);
+      console.log('[presence] 心跳超时判离场 ' + out.result.count + ' 人 sid=' + sid);
+      await audit(null, 'system', 'presence_timeout', {
+        sid, detail: { count: out.result.count, timeoutMs: PRESENCE_TIMEOUT_MS }
+      });
+    } catch (e) {
+      console.error('[presence] 巡检失败 sid=' + sid + ':', e && e.message ? e.message : e);
+    }
+  }
+
+  // 表只保留最近两倍超时窗的行：更早的行已经不参与任何判定，
+  // 留着只会在 UNLOGGED 表里越堆越长（且每次崩溃重建后其实是空的，代价很低）。
+  try {
+    const n = await store.sweepPresenceRows(now - PRESENCE_TIMEOUT_MS * 2);
+    if (n) console.log('[presence] 清理过期心跳行 ' + n + ' 条');
+  } catch (e) {
+    console.error('[presence] 清理心跳行失败:', e && e.message ? e.message : e);
+  }
+}
+
 /** 单个玩家的选择态（对外统一口径）：submitted > draft > none。
  *  已离开的玩家不进入任何对外列表，因此这里也不考虑 left。 */
 function choiceOf(session, pid) {
@@ -706,6 +928,10 @@ function buildStatePayload(session, pid, view) {
     round: session.round,
     locked: session.number != null,
     number: session.number != null ? session.number : undefined,
+    // 本局是否已由员工端「开始本局」。未开始时玩家端停在 prize 页等待，
+    // 开始时统一切到提交预测并起算倒计时（见 startedAt）。
+    started: session.startedAt != null,
+    startedAt: session.startedAt != null ? session.startedAt : null,
     // 席位：seatCount 是配置的容纳人数，seats 是占用情况（选座界面依赖它实时刷新），
     // mySeat 只对本机已登记玩家有意义（未登记 / 新一轮开局前为 null）
     seatCount: session.seatCount,
@@ -721,6 +947,7 @@ function buildStatePayload(session, pid, view) {
     },
     counts: countChoices(session),
     players: bigscreen ? bigscreenPlayers(session) : publicPlayers(session),
+    // 报名阶段奖品展示：prizes 是四档文案，「开始本局」前玩家在 prize 页提前看到本场奖品
     me: me ? {
       id: me.id,
       maskedId: me.maskedId,
@@ -1769,6 +1996,27 @@ async function handleApi(req, res, url) {
     });
   }
 
+  /* 玩家端：绑定令牌续期（静默换新）。
+   *
+   * 令牌本身无状态（HMAC 签名），续期等价于重新签一张同类令牌，不需要口令；
+   * 但必须持有一张**当前有效**的令牌才允许续，否则等于绕过了口令校验。
+   * 只在「场次仍然 open」时续：场次已关闭续了也没用，让玩家端走切换流程。
+   * 注意这里不做「续期次数」限制 —— 令牌有效期 12 小时，正常玩家一场活动远用不到，
+   * 而真正该拦的是伪造/过期，这两种 verifyBind 已经拒了。 */
+  if (req.method === 'POST' && url.pathname === '/api/session-refresh') {
+    const body = await readBody(req);
+    if (!body) return json(res, 400, { ok: false, code: 'bad_request' });
+    const bind = verifyBind(String(body.ut || ''));
+    if (!bind) return json(res, 403, { ok: false, code: 'session_need_unlock', reason: 'bad_token' });
+
+    const s = await store.load(bind.sid, { fresh: true });
+    if (!s) return json(res, 404, { ok: false, code: 'session_not_found' });
+    if (s.status !== 'open') return json(res, 409, { ok: false, code: 'session_closed' });
+
+    const exp = Date.now() + PLAYER_BIND_TTL;
+    return json(res, 200, { ok: true, sid: bind.sid, ut: signBind(bind.sid, exp), expiresAt: exp });
+  }
+
   /* 新建场次（员工端）。上限与序号在 db 的全局锁内判定，两台实例同时新建也不会超卖。 */
   if (req.method === 'POST' && url.pathname === '/api/session-create') {
     const body = await readBody(req);
@@ -1957,6 +2205,13 @@ async function handleApi(req, res, url) {
     // 场次关闭：内存草稿与提交回执一并清掉（草稿本来就不落库，没有历史需要保留）
     clearDrafts(session.id);
     forgetReceipts(session.id);
+    // 心跳行也没用了：场次是终态，不会再有人被判离场。留着只是占表。
+    await store.clearPresence(session.id).catch((e) => {
+      console.error('[presence] 关闭场次清心跳失败 sid=' + session.id + ':', e && e.message ? e.message : e);
+    });
+    for (const key of Array.from(presenceWrittenAt.keys())) {
+      if (key.startsWith(session.id + '\u0000')) presenceWrittenAt.delete(key);
+    }
     // 关闭前把已锁定的本轮顺带归档（幂等；已归档则只做一次 SELECT）
     if (session.number != null) {
       const w = await db.archiveSnapshot(session);
@@ -1996,7 +2251,18 @@ async function handleApi(req, res, url) {
     if (view === 'bigscreen' && !BIGSCREEN_PUBLIC && !ctx.staff) {
       return json(res, 403, { ok: false, code: 'bigscreen_unauthorized' });
     }
-    return json(res, 200, buildStatePayload(ctx.session, pid, view));
+    // 玩家带 pid 来拉状态 = 页面还活着（玩家端每帧都会带上自己的 pid），
+    // 这是除 SSE 心跳之外第二强的在场证据：SSE 挂了但轮询还在的人不该被判离场。
+    if (!view && pid) touchPresence(ctx.session.id, pid);
+    // 绑定令牌的剩余有效期一起回给玩家端：玩家端据此在快过期时静默换新令牌，
+    // 否则玩到一半令牌到期会被直接弹回选场次（现场体验最差的一类中断）。
+    // 员工/大屏视角没有玩家令牌，不带这个字段。
+    const utRaw = url.searchParams.get('ut') || '';
+    const bindInfo = (!view && utRaw) ? verifyBind(utRaw) : null;
+    return json(res, 200, {
+      ...buildStatePayload(ctx.session, pid, view),
+      ...(bindInfo ? { bindExpiresAt: bindInfo.exp } : {})
+    });
   }
 
   /* 席位占用查询：玩家端选座界面用（也用于刷新「刚被别人抢走」的乐观更新）。
@@ -2199,6 +2465,8 @@ async function handleApi(req, res, url) {
         // 但本轮已锁定后不再放回：锁定即名单冻结，否则「离开前不算、回来后又有」
         // 会让结果表与已落库的归档对不上。
         if (s.number == null) existing.leftAt = null;
+        // 起点缺失（历史行 / 被清过）就补上本局起点，避免这一行永久处于「不限时」
+        if (existing.betStartedAt == null) existing.betStartedAt = s.startedAt;
         return { result: { pid: id, status: 'known', seatNo: seat.no } };
       }
 
@@ -2208,10 +2476,16 @@ async function handleApi(req, res, url) {
       }
 
       // 情况三：本场次本轮新码 → 建档（席位号随玩家一起落库，便于大屏/员工端按座位展示）
-      // betStartedAt = 本轮下注倒计时起点：玩家「开始这一轮」就在登记这一刻。
+      //
+      // 开局前就允许登记：玩家流程是「扫码登录 → 规则 → 奖品页等待 → 员工开始本局」，
+      // 登录这一下必须发生在开局之前，否则奖品页永远到不了。
+      // 抢跑风险由起点管控，不靠拦截登记：betStartedAt 直接取 s.startedAt，
+      // 未开局时是 null（= 无窗口、不显示倒计时、不接受提交），
+      // 员工开局时 /api/start 会把全场玩家的起点统一改成那一刻。
+      const betStart = s.startedAt == null ? null : s.startedAt;
       s.players[id] = {
         id, enc, maskedId, seatNo: seat.no, oddEven: null, number: null,
-        registeredAt: Date.now(), betStartedAt: Date.now(), submittedAt: null
+        registeredAt: Date.now(), betStartedAt: betStart, submittedAt: null
       };
       seat.memberId = id;
       seat.memberEnc = enc;
@@ -2604,6 +2878,54 @@ async function handleApi(req, res, url) {
     });
   }
 
+  /* 开始本局（员工端）。
+   * 玩家端流程是「登录 → 规则 → 奖品页等待 → 员工开本局 → 提交预测」，
+   * 这一下点击就是那个唯一的放行信号：置 startedAt 后广播，所有已登录玩家
+   * 同时切到提交预测，倒计时（betWindowOf）从这一刻起算。
+   * 幂等：已经开过就不重复写库、不递增版本号，第二台实例点也只会拿到同一结果。 */
+  if (req.method === 'POST' && url.pathname === '/api/start') {
+    const body = await readBody(req);
+    if (!body) return json(res, 400, { ok: false, code: 'bad_request' });
+    const staff = await getStaffSession(body.token);
+    if (!staff) return json(res, 401, { ok: false, code: 'unauthorized' });
+
+    const sidStart = String(body.sid || '') || staff.sessionId;
+    const out = await store.mutate(sidStart, (s) => {
+      if (s.status !== 'open') {
+        return { abort: { status: 409, body: { ok: false, code: 'session_closed' } } };
+      }
+      // 本轮已开奖：这一局结束了，不能再「开始」，必须走新一轮
+      if (s.number != null) {
+        return { abort: { status: 409, body: { ok: false, code: 'round_locked', number: s.number } } };
+      }
+      if (s.startedAt != null) return { skip: true, result: { already: true } };
+      const now = Date.now();
+      s.startedAt = now;
+      // 已登记的玩家统一从这一刻起算倒计时，而不是各自扫码那一刻：
+      // 先登录的人在 prize 页等了一段时间，不能再被扣掉那段时间
+      for (const p of Object.values(s.players)) {
+        p.betStartedAt = now;
+      }
+      return { result: { already: false } };
+    });
+
+    if (out.notFound) return json(res, 404, { ok: false, code: 'session_not_found' });
+    if (out.aborted) return json(res, out.aborted.status, out.aborted.body);
+    if (out.conflict) return json(res, 409, { ok: false, code: 'write_conflict' });
+    if (out.failed) return json(res, 500, { ok: false, code: 'write_failed' });
+    if (!out.result.already) {
+      await audit(req, staff, 'round_start', {
+        sid: sidStart,
+        detail: { round: out.session ? out.session.round : null, players: out.session ? Object.keys(out.session.players).length : 0 }
+      });
+    }
+    return json(res, 200, {
+      ok: true, already: !!out.result.already, sid: sidStart,
+      round: out.session ? out.session.round : null,
+      startedAt: out.session ? out.session.startedAt : null
+    });
+  }
+
   /* 开始新一轮（员工端）。
    * 先确保已锁定的一轮已经归档（归档失败就不许清空，归档表是唯一留痕），
    * 再在 mutator 里核对「轮次号 + 是否已锁定」——两台实例同时点「新一轮」只有一个生效，
@@ -2648,6 +2970,8 @@ async function handleApi(req, res, url) {
       s.number = null;
       s.lockedAt = null;
       s.lockedBy = '';
+      // 新一轮回到「未开始」：玩家重新登录后先看规则与奖品，等员工再点「开始本局」
+      s.startedAt = null;
       s.players = {};
       // 席位：设备绑定保留（换轮次不用重新选座），只清「这一轮坐在这里的会员」。
       // 会员登记仍然是每轮一次（players 清空 → 玩家端回到扫码卡片），
@@ -2674,6 +2998,15 @@ async function handleApi(req, res, url) {
     // 新一轮：上一轮的草稿与提交回执全部作废（草稿不进下一轮，避免串轮误显示）
     clearDrafts(sidReset);
     forgetReceipts(sidReset);
+    // 心跳同理：新一轮的人是新登记的，上一轮的心跳行不该被继承。
+    // 不清的话，刚换轮次的人会「凭上一轮的心跳」被当成还活着，判离场要白等一个超时窗。
+    await store.clearPresence(sidReset).catch((e) => {
+      console.error('[presence] 换轮次清心跳失败 sid=' + sidReset + ':', e && e.message ? e.message : e);
+    });
+    // 进程内的节流记录一并清掉，否则下一轮的首次心跳可能被上一轮的窗口挡掉
+    for (const key of Array.from(presenceWrittenAt.keys())) {
+      if (key.startsWith(sidReset + '\u0000')) presenceWrittenAt.delete(key);
+    }
     return json(res, 200, { ok: true, round: out.result.round, sid: out.session.id });
   }
 
@@ -3082,8 +3415,6 @@ async function handleApi(req, res, url) {
 
 /* ---------------- SSE 流端点 ---------------- */
 
-const SSE_HEARTBEAT_MS = 15000; // 心跳间隔：15 秒发一次，防止代理/浏览器超时断开
-
 /**
  * 重连是否需要撤销 pagehide 留下的 leftAt —— 只读判定，不写库。
  *
@@ -3190,9 +3521,13 @@ async function handleStream(req, res, url) {
   // 心跳定时器：既是保活，也是唯一的「连接还活着吗」巡检点。
   // 写失败 / 待发队列堆爆（半开连接）都说明对端已经不在，就地回收，
   // 否则它会一直挂在组里、一直吃内存，直到内核 TCP 超时（实测 >70s 也不一定报）。
+  // 写成功 = 对端还连着 = 在场证据（巡检会豁免本地仍连着的人，同时这份证据也落库）。
   client.heartbeat = setInterval(() => {
-    if (!sseSend(res, 'ping', { t: Date.now() })) sseKillClient(session.id, client);
+    if (!sseSend(res, 'ping', { t: Date.now() })) { sseKillClient(session.id, client); return; }
+    if (pid) touchPresence(session.id, pid);
   }, SSE_HEARTBEAT_MS);
+  // 建连即记一次：新连上的玩家不该等一个心跳周期才算「活着」
+  if (pid) touchPresence(session.id, pid);
 
   // 客户端主动关闭（关闭页面/调用 close()）：清理资源
   req.on('close', () => {
@@ -3456,6 +3791,20 @@ async function start() {
     // 单实例/多实例都安全：草稿可能被复制到多台，但真正落库由 store.mutate 的 CAS 去重。
     const betTimer = setInterval(sweepAutoSubmit, AUTO_SUBMIT_TICK_MS);
     if (betTimer.unref) betTimer.unref();
+
+    // 在场巡检：杀进程 / 断网导致的「静默离场」兜底（见 sweepPresence）。
+    // 周期取超时时间的 1/6，保证判离场的延迟不会比超时本身多出太多。
+    const presenceTimer = setInterval(sweepPresence, PRESENCE_SWEEP_MS);
+    if (presenceTimer.unref) presenceTimer.unref();
+
+    // 数据库崩溃恢复后，UNLOGGED 的 player_presence 会被 Postgres 清空（已实测）。
+    // 那一刻全场玩家的心跳证据全部消失，下一轮巡检会把**所有在场玩家**判离场 ——
+    // 一次库抖动就清空整场名单，比不清理严重得多。
+    // 所以启动时（含崩溃恢复后的重启）先给所有未锁定轮次的在场玩家补一条心跳，
+    // 把「现在」当作他们的新起点：真的走了的人，一个超时窗后仍会被清掉。
+    await reseedPresence().catch((e) => {
+      console.error('[presence] 重启后补心跳起点失败:', e && e.message ? e.message : e);
+    });
   } catch (e) {
     console.error('[db] 数据库初始化失败，应用无法启动:', e.message);
     console.error('  请确认 DATABASE_URL 已配置（Fly.io: fly secrets set DATABASE_URL=postgresql://user:pass@host:port/db）');

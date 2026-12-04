@@ -207,6 +207,19 @@
     <div class="hint" data-i18n="p_predHint">点选即同步到现场大屏；倒计时结束前可提交，提交后不可修改；超时未提交将按当前已选内容自动提交。</div>
   </div>
 
+  <!-- ①-2 奖品页（规则之后）：
+       本局未开始前，已登录玩家停在这里等待，员工端点「开始本局」后统一切到提交预测。
+       四档奖品全部展示，让玩家在开局前就看清本场能赢什么。 -->
+  <div class="card hidden" id="cardPrize">
+    <h2><span class="step">2</span><span data-i18n="p_prizePageTitle">本场奖品</span></h2>
+    <div class="prize-list" id="prizeList"></div>
+    <div class="prize-wait" id="prizeWait">
+      <div class="spinner"></div>
+      <div class="pw-main" data-i18n="p_prizeWaiting">等待工作人员开始本局…</div>
+      <div class="hint" data-i18n="p_prizeWaitHint">本局开始后会自动进入提交预测，请留在本页面等候。</div>
+    </div>
+  </div>
+
   <!-- ③ 等待开奖 -->
   <div class="card hidden" id="cardWait">
     <div class="waiting">

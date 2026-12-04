@@ -226,7 +226,8 @@
   }
 
   /* ---------- 玩家端规则介绍（登录成功后自动展示 10 秒） ----------
-     触发点只有一个：扫码/手动登记成功（handleScannedContent）。
+     流程：登录 → 规则层 → 奖品页（等员工端「开始本局」）→ 提交预测。
+     规则期间的背景卡片就是奖品页：规则一关，玩家自然落在奖品页等待，不需要额外跳转。
      同一身份在本次页面里最多展示一次；刷新页面（已有本地身份）不会重放。
      关闭方式：点击任意区域立即关闭，或倒计时结束自动关闭。
      关闭后遮罩从布局与点击链路中彻底移除，不影响后续扫码/预测/语言切换。 */
@@ -331,10 +332,14 @@
   rulesEl().addEventListener('click', function () { closeRules(); });
 
   /* ---------- 状态判定 ---------- */
+  /* prize：已登录、本局还没开始（员工端未点「开始本局」）→ 停在奖品页等待。
+     这是「登录 → 规则 → 奖品 → 等待开始 → 提交预测」里那个等待态，
+     由服务端 started 决定，玩家端自己不能越过。 */
   function phase(s) {
     if (!sid) return 'pick';                   // 还没选场次（或本场已结束被清空）
     if (!seat) return 'seat';                  // 本机还没加入本场次（需选席位）
     if (!s || !s.me) return 'unreg';           // 未扫码（或新一轮）
+    if (!s.started) return 'prize';            // 已登录、本局未开始
     if (!s.me.submitted) return 'ready';       // 已登记待预测（部分选择也算已提交，见 me.submitted）
     if (!s.locked) return 'wait';              // 已预测等待开奖
     return 'done';                             // 已出结果
@@ -344,6 +349,7 @@
     pick:  { cls: 'st-unreg', text: function () { return t('p_pickTitle'); } },
     seat:  { cls: 'st-unreg', text: function () { return t('p_st_seat'); } },
     unreg: { cls: 'st-unreg', text: function () { return t('p_st_unreg'); } },
+    prize: { cls: 'st-ready', text: function () { return t('p_st_prize'); } },
     ready: { cls: 'st-ready', text: function () { return t('p_st_ready'); } },
     wait:  { cls: 'st-wait',  text: function () { return t('p_st_wait'); } },
     done:  { cls: 'st-done',  text: function () { return t('p_st_done'); } }
@@ -393,12 +399,15 @@
 
   /** 截止后的界面态：按钮不可点 + 给出「已截止」说明。
    *  必须在计时器里也调一次 —— 到点那一刻不一定会来 state（没有提交就没有落库变更），
-   *  只靠 render 恢复不了按钮状态。 */
+   *  只靠 render 恢复不了按钮状态。
+   *
+   *  ready 时按截止态设；不在 ready（奖品页 / 等待 / 结果）时显式放开：
+   *  render 每帧都会调用它，不重置就会把上一轮遗留的 disabled 带进新一轮。 */
   function applyBetLockedUI() {
     var ph = phase(state);
     var closed = betExpired();
     var btn = $('predBtn');
-    if (btn && ph === 'ready') btn.disabled = closed;
+    if (btn) btn.disabled = ph === 'ready' ? closed : false;
     var hint = $('predClosed');
     if (hint) hint.classList.toggle('hidden', !(ph === 'ready' && closed));
   }
@@ -472,9 +481,13 @@
     $('cardSession').classList.toggle('hidden', !(picking || ph === 'pick'));
     $('cardSeat').classList.toggle('hidden', picking || ph !== 'seat');
     $('cardScan').classList.toggle('hidden', picking || ph !== 'unreg');
+    $('cardPrize').classList.toggle('hidden', picking || ph !== 'prize');
     $('cardPred').classList.toggle('hidden', picking || ph !== 'ready');
     $('cardWait').classList.toggle('hidden', picking || ph !== 'wait');
     $('cardResult').classList.toggle('hidden', picking || ph !== 'done');
+
+    // 奖品页：四档全部展示，等员工端开本局
+    if (ph === 'prize') renderPrizePage(s);
 
     // 扫码页一出现就自动取权限并开相机（不依赖任何按钮）；离开该阶段立刻释放摄像头
     if (!picking && ph === 'unreg') {
@@ -736,6 +749,31 @@
     box.className = 'prize' + (tier === 'miss' ? ' miss' : '');
   }
 
+  /* ---------- 奖品页（本局开始前） ----------
+   * 玩家登录后先看规则、再看本场奖品，然后停在这里等员工端「开始本局」。
+   * 四档全部列出（不是结果页那种只显示命中的一档），空档位自动跳过；
+   * 一档都没配时退回一句提示，不让玩家对着一张空卡片等。
+   */
+  var PRIZE_TIER_ORDER = ['both', 'number', 'oddeven', 'miss'];
+
+  function renderPrizePage(s) {
+    var box = $('prizeList');
+    if (!box) return;
+    var prizes = (s && s.prizes) || {};
+    var html = PRIZE_TIER_ORDER.filter(function (tier) {
+      return hasValidPrize(prizes[tier]);
+    }).map(function (tier) {
+      var cfg = prizes[tier];
+      var desc = localizedText(cfg.desc);
+      return '<div class="prize-item' + (tier === 'miss' ? ' miss' : '') + '">' +
+        '<div class="pi-tier">' + esc(t(PRIZE_LABEL[tier])) + '</div>' +
+        '<div class="pi-title">' + esc(localizedText(cfg.title)) + '</div>' +
+        (desc ? '<div class="pi-desc">' + esc(desc) + '</div>' : '') +
+        '</div>';
+    }).join('');
+    box.innerHTML = html || '<div class="hint" style="margin:0;text-align:center">' + esc(t('p_prizeEmpty')) + '</div>';
+  }
+
   /* ---------- 网络（SSE 实时推送 + 断线重连） ---------- */
   var es = null;          // EventSource 实例
   var streamClosed = false; // 手动关闭标记（登出/页面隐藏时置 true，避免误判为断线）
@@ -777,19 +815,53 @@
     return fetch(url, { cache: 'no-store' }).then(function (r) { return r.json(); });
   }
 
+  /* ---------- 绑定令牌续期 ----------
+   * 服务端 12 小时签发一次，正常活动用不满，但「页面挂着过夜再回来」「手机休眠很久」
+   * 都会撞上到期，那一下会把玩家直接踢回选场次并要求重输口令。
+   * 这里在剩余有效期低于阈值时静默换一张，失败就什么都不做（下次 state 再试）。
+   * 用 refreshing 去重：applyState 每帧都会调，没有闸门就会一秒发一次续期请求。 */
+  var BIND_REFRESH_AT = 30 * 60 * 1000;   // 剩余不足 30 分钟就续
+  var refreshingBind = false;
+
+  function maybeRefreshBind(expiresAt) {
+    if (!expiresAt || !ut || !sid || refreshingBind) return;
+    if (Number(expiresAt) - Date.now() > BIND_REFRESH_AT) return;
+    refreshingBind = true;
+    fetch('/api/session-refresh', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ut: ut })
+    }).then(function (r) { return r.json(); }).then(function (d) {
+      refreshingBind = false;
+      if (!d || !d.ok) return;             // 场次已关闭 / 令牌已失效：交给既有流程处理
+      ut = d.ut;
+      bind = { sid: d.sid, ut: d.ut, exp: Number(d.expiresAt) || 0 };
+      try { localStorage.setItem(BIND_KEY, JSON.stringify(bind)); } catch (e) { /* 忽略 */ }
+    }).catch(function () { refreshingBind = false; });
+  }
+
   function applyState(s) {
     if (!s || !s.ok) return;
     // 场次已被关闭：退回场次选择（正常情况下服务端会先推 session_closed 事件）
     if (s.session && s.session.status === 'closed') { onSessionClosed(); return; }
+    // 令牌快到期就静默续：不续的话玩到一半会被弹回选场次（现场最难受的中断）
+    maybeRefreshBind(s.bindExpiresAt);
     $('connLost').classList.add('hidden');
     if (s.seats) seatList = s.seats;   // 席位占用随状态一起刷新（选座界面实时可见）
     // 倒计时按服务端时钟算：校准本地偏移，避免手机时间不准导致秒数提前/滞后归零
     if (s.serverTime) betClockSkew = Number(s.serverTime) - Date.now();
     var prevPh = state ? phase(state) : null;
+    var prevRound = state ? state.round : null;
     state = s;
     render();
     resumeDraft(s);
     if (prevPh === 'wait' && phase(s) === 'done') toast(t('p_resultLab') + ' 🎉', 'ok');
+    // 员工端点了「开始本局」：所有停在奖品页的玩家统一被切到提交预测，
+    // 给一声提示 + 轻震动，避免玩家没注意到页面变了、白等一轮。
+    if (prevPh === 'prize' && phase(s) === 'ready' && prevRound === s.round) {
+      toast(t('p_roundStarted'), 'ok');
+      try { if (navigator.vibrate) navigator.vibrate(60); } catch (e) { /* 忽略 */ }
+    }
   }
 
   /** 关闭当前 SSE 连接（手动/重连前统一走这里，避免遗留连接）。 */
@@ -1104,19 +1176,26 @@
     fetch('/api/scan', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ content: content, sid: sid, ut: ut, deviceId: deviceId })
-    }).then(function (r) { return r.json(); }).then(function (d) {
-      if (!d.ok) {
-        if (handleAuthFail(d)) return;
-        // 席位失效（被清 / 场次重建）：退回选座，而不是让玩家对着扫码卡片反复失败
-        if (d.code === 'seat_required') {
-          clearSeat();
-          refreshSeats();
-          render();
+    }).then(function (r) { return r.json(); })      .then(function (d) {
+        if (!d.ok) {
+          if (handleAuthFail(d)) return;
+          // 席位失效（被清 / 场次重建）：退回选座，而不是让玩家对着扫码卡片反复失败
+          if (d.code === 'seat_required') {
+            clearSeat();
+            refreshSeats();
+            render();
+          }
+          // 本局还没开始（员工端未点「开始本局」）：扫码不算数。通常是旧页面/
+          // 旧状态下的操作，直接拉一次全态把它带到奖品页等待，并给一句说明。
+          if (d.code === 'round_not_started') {
+            $('scanErr').textContent = t('p_err_round_not_started');
+            poll();
+            return;
+          }
+          $('scanErr').textContent = window.I18N.errCode(d.code, d, 'p_err_') || t('p_scanFail');
+          if (fromCamera) resumeAutoScan();
+          return;
         }
-        $('scanErr').textContent = window.I18N.errCode(d.code, d, 'p_err_') || t('p_scanFail');
-        if (fromCamera) resumeAutoScan();
-        return;
-      }
       pid = d.pid;
       localStorage.setItem(pidKey(sid), pid);
       // 登录成功 → 展示规则介绍（10 秒 / 点击即关）；规则层已占用全屏时不再叠 toast
