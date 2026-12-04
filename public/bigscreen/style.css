@@ -573,6 +573,119 @@ body {
 .board.is-grid .bar-sess { max-width: 38vw; }
 .board.is-grid .clock { display: none; }
 
+/* ---------- 本局獎品：蓋在盤面上的織錦幕 ----------
+   開獎後給每個「拿到獎品」的席位蓋一層幕，本局結束期間一直留著，換場 / 開下一輪清掉。
+
+   三條幾何是量出來的，別隨手改：
+     1. 容器 inset 7%（相對 .pc）。盤面內容橫向 11.13%–90.52%、縱向 15.8%–92.8%，
+        7% 剛好蓋滿全部盤面，又讓盤體金框和四角回紋整圈露在外面。
+     2. 布從容器 9.5% 起垂（= 盤面 15.17%）。名牌下沿在 15.0%，所以拱形名牌連同
+        會員號 / 狀態整條留著——這是 3B 唯一的主動讓位，幕頭用一道金桿收邊。
+     3. 布垂到容器 101.1%（= 盤面 93.95%），牌面與鍵區全在布下，盤底金框留 6%。
+   覆蓋層是 .pc-oe 的直接子節點，跟著 --sw 縮放與父級旋轉走，不改盤體任何樣式。 */
+.pc-prize {
+  position: absolute; inset: 7%; z-index: 6; pointer-events: none;
+}
+/* 名牌要壓在幕之上：.seat-head 在 DOM 裡排在 .pc-oe 之後、z-index 只有 3，
+   不提層級幕（z-index 6）會把貴賓號 / 脫敏號吃掉。main 已把名牌從 .pc-top
+   改成 .seat-head，這裡跟著改目標。 */
+.seat-head { z-index: 7; }
+
+.pz-cloth {
+  position: absolute; left: 0; right: 0; top: 9.5%; height: 91.6%;
+  display: flex; flex-direction: column; align-items: center; justify-content: center;
+  gap: .28em; padding: 1.05em .9em 1.15em;
+  background:
+    repeating-linear-gradient(90deg, rgba(255, 220, 180, .035) 0 1px, transparent 1px 4px),
+    repeating-linear-gradient(0deg, rgba(255, 220, 180, .028) 0 1px, transparent 1px 4px),
+    linear-gradient(180deg, #4a1019 0%, #3a0a12 50%, #2b060d 100%);
+  border-bottom: 1px solid rgba(232, 195, 122, .16);
+  box-shadow: 0 -.18em .4em rgba(0, 0, 0, .5);
+  transform-origin: 50% 0;
+  animation: pzDrop .44s cubic-bezier(.22, .7, .2, 1) both;
+  animation-delay: var(--pz-delay, 0s);
+}
+/* 雙道金線內框：外框貼著布邊，內框再收一道，像織錦的緄邊 */
+.pz-cloth::before, .pz-cloth::after {
+  content: ""; position: absolute; pointer-events: none;
+  border: 1px solid rgba(232, 195, 122, .34);
+}
+.pz-cloth::before { inset: .62em .34em .34em; }
+.pz-cloth::after { inset: .8em .5em .5em; border-color: rgba(232, 195, 122, .14); }
+
+/* 幕頭金桿：壓在布的上沿、貼著名牌底邊，兩端各一顆桿頭 */
+.pz-rod {
+  position: absolute; left: -.1em; right: -.1em; top: -.02em; height: .24em;
+  border-radius: 99px; z-index: 2;
+  background: linear-gradient(180deg, #f7e2ae 0%, #c9a45e 58%, #8a6224 100%);
+  box-shadow: 0 .08em .2em rgba(0, 0, 0, .6), inset 0 .04em 0 rgba(255, 245, 215, .5);
+}
+.pz-rod::before, .pz-rod::after {
+  content: ""; position: absolute; top: 50%; width: .4em; height: .4em; margin-top: -.2em;
+  border-radius: 50%;
+  background: radial-gradient(circle at 34% 30%, #f7e2ae, #a9782c);
+  box-shadow: 0 .04em .12em rgba(0, 0, 0, .55);
+}
+.pz-rod::before { left: -.18em; }
+.pz-rod::after { right: -.18em; }
+
+/* 下擺繩結：一道金繩壓在盤底金框上，兩端各垂一條短穗 */
+.pz-cord {
+  position: absolute; left: 0; right: 0; bottom: 0; height: .38em; z-index: 2;
+  background: linear-gradient(180deg, #c9a45e, #8a6224);
+}
+.pz-cord::before, .pz-cord::after {
+  content: ""; position: absolute; bottom: -.5em; width: .16em; height: .5em;
+  border-radius: 0 0 50% 50%;
+  background: linear-gradient(180deg, #c9a45e, #8a6224);
+}
+.pz-cord::before { left: .72em; }
+.pz-cord::after { right: .72em; }
+
+/* 獎名：字號按字數分三檔，小盤面（12 席約 152px）也不會擠成兩行糊字 */
+.pz-name {
+  position: relative; z-index: 1; margin: 0; max-width: 100%;
+  font-family: var(--serif); font-weight: 700; font-size: 1.5em; line-height: 1.18;
+  letter-spacing: .16em; text-indent: .16em; text-align: center; color: #f7e2ae;
+  text-shadow: 0 .06em .18em rgba(0, 0, 0, .6);
+  overflow-wrap: anywhere;
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+}
+.pz-name.md { font-size: 1.16em; letter-spacing: .08em; text-indent: .08em; line-height: 1.22; }
+.pz-name.sm { font-size: .98em; letter-spacing: .02em; text-indent: .02em; line-height: 1.26; }
+
+/* 席號：與盤面上方 .seat-tag 同一套說法（貴賓 N），一一對應的憑證是這一行 */
+.pz-seat {
+  position: relative; z-index: 1;
+  font-family: var(--serif); font-weight: 700;
+  font-size: .62em; font-size: max(.62em, 8px); line-height: 1.2;
+  letter-spacing: .26em; text-indent: .26em; color: var(--muted); white-space: nowrap;
+}
+
+/* 全員加獎：本輪命中特殊數字時掛在席號下面，金底黑字，遠看也知道這份是額外的 */
+.pz-bonus {
+  position: relative; z-index: 1; margin-top: .12em;
+  display: inline-flex; align-items: center; gap: .34em; max-width: 100%;
+  padding: .1em .4em .1em .26em; border-radius: 99px;
+  font-size: .52em; font-size: max(.52em, 7px); line-height: 1.35; color: #2f1400;
+  background: linear-gradient(180deg, #edd49b 0%, #c2a05c 62%, #a07b34 100%);
+  box-shadow: 0 .05em .14em rgba(0, 0, 0, .45), inset 0 .04em 0 rgba(255, 245, 215, .45);
+}
+.pz-bonus b { font-weight: 800; letter-spacing: .06em; white-space: nowrap; }
+.pz-bonus span { font-weight: 700; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* 幕落：從金桿往下展開，不是整塊淡入——落下本身就是「本局結束」的提示 */
+@keyframes pzDrop {
+  from { opacity: 0; transform: translateY(-.5em) scaleY(.94); }
+  to { opacity: 1; transform: none; }
+}
+/* 切語言等強制重繪不重播入場動畫（否則整桌幕布會再落一次） */
+.pc-prize.pz-now .pz-cloth { animation: none; }
+
+@media (prefers-reduced-motion: reduce) {
+  .pz-cloth { animation: none; }
+}
+
 .hidden { display: none !important; }
 
 /* 有了容器查询，字号直接按匾高算，任何视口 / 网格模式下都不会溢出内芯 */

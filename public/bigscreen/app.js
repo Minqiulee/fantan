@@ -216,6 +216,7 @@
 
   function resetBoard() {
     cards.clear();
+    clearPrizes();     // 換場第一件事：把上一場的獎品幕全部拆掉，別等重繪
     slots.forEach(function (s) { s.pid = null; paintEmpty(s.card); });
     lastVersion = -1;
     curRound = null;
@@ -584,7 +585,13 @@
     el.appendChild(oeWrap);
     el.appendChild(key);
 
-    return { el: el, refs: { oe: oeRefs, cells: cellRefs }, sig: '', locked: false };
+    // main 重构后盘面不再有 top / id / vet / st 这几个节点（姓名牌已移到席位头部），
+    // 这里只保留实际存在的节点；奖品幕挂在 oeWrap 上。
+    return {
+      el: el,
+      refs: { pad: pad, oe: oeRefs, oeWrap: oeWrap, cells: cellRefs },
+      sig: '', locked: false
+    };
   }
 
   /** 空席 = 一张没人动过的盘：整块压暗，不留提示文字
@@ -633,7 +640,7 @@
     el.appendChild(card.el);
     seatsEl.appendChild(el);
 
-    return { el: el, tag: tag, card: card, pid: null, no: no };
+    return { el: el, tag: tag, card: card, pid: null, ang: 0, no: no, prizeEl: null, prizeSig: '' };
   }
 
   /** 把一份玩家数据画到盘面上（d = 当前状态负载，含 locked / number 用于命中标记）
@@ -702,7 +709,143 @@
     return [p.status || '', p.oe || '', p.num == null ? '' : p.num].join('|');
   }
 
-  /** 玩家落到哪个席位：认席号，不认下标（席号可能不连续）；对不上就补第一个空位 */
+  /* ---------- 本局獎品：蓋在盤面上的織錦幕 ----------
+   * 開獎後（d.locked）給每個拿到獎品的席位蓋一層幕，本局結束期間一直留著；
+   * 換場 / 開下一輪 / 撤銷開獎一律先清再畫，不允許舊幕跨局殘留。
+   *
+   * 兩個「一對一」是結構保證的，不靠肉眼對：
+   *   1. 座席認 seatNo（席號本來就不連續，1,2,3,5,6,8），不認數組下標；
+   *   2. 幕只掛在該席位自己的 .pc-oe 裡，刪也只刪這一個節點。
+   */
+  var PRIZE_LOCALES = ['zh-CN', 'zh-HK', 'en-US'];
+
+  /** 三語字段取當前語言的文案：先當前語言，再按固定順序回退（某種語言漏填也不顯示空白） */
+  function prizeText(field) {
+    if (!field) return '';
+    if (typeof field === 'string') return String(field).trim();
+    var order = [window.I18N.getLocale()].concat(PRIZE_LOCALES);
+    for (var i = 0; i < order.length; i += 1) {
+      var v = field[order[i]];
+      if (v != null && String(v).trim()) return String(v).trim();
+    }
+    return '';
+  }
+
+  /** 這一檔配了獎品沒有：名稱有內容才算（只有說明沒有名稱 = 沒配） */
+  function hasPrize(cfg) { return !!cfg && typeof cfg === 'object' && !!prizeText(cfg.title); }
+
+  /** 這個人這一輪拿到哪一檔：單雙、數字兩次獨立猜測，四種組合互斥（與玩家端同一口徑） */
+  function tierOfPlayer(p, d) {
+    if (!p || !p.submitted || d.number == null) return '';
+    var oe = p.oddEven != null ? p.oddEven : p.oe;      // 大屏負載兩個字段都有，舊幀只有 oe
+    var num = p.number != null ? Number(p.number) : Number(p.num);
+    var oeHit = (oe === '单') === (d.number % 2 === 1);
+    var numHit = num === d.number;
+    return numHit ? (oeHit ? 'both' : 'number') : (oeHit ? 'oddeven' : 'miss');
+  }
+
+  function dropPrize(slot) {
+    if (slot.prizeEl && slot.prizeEl.parentNode) slot.prizeEl.parentNode.removeChild(slot.prizeEl);
+    slot.prizeEl = null;
+    slot.prizeSig = '';
+  }
+
+  function clearPrizes() {
+    for (var i = 0; i < slots.length; i++) dropPrize(slots[i]);
+  }
+
+  /** 蓋一層幕。文本 / 檔位沒變就原地不動——否則每次快照都會把入場動畫重播一遍 */
+  function paintPrize(slot, sig, name, bonusLabel, bonusName, delay, instant) {
+    if (slot.prizeEl && slot.prizeSig === sig) return;
+    dropPrize(slot);
+
+    var wrap = document.createElement('div');
+    wrap.className = 'pc-prize' + (instant ? ' pz-now' : '');
+    wrap.style.setProperty('--pz-delay', delay + 'ms');
+    wrap.setAttribute('data-seat', String(slot.no));
+
+    var cloth = document.createElement('div');
+    cloth.className = 'pz-cloth';
+
+    var rod = document.createElement('i');
+    rod.className = 'pz-rod';
+    var nm = document.createElement('div');
+    // 字號按字數分檔：4 字以內最大，5–7 字收一檔，再長就兩行（152px 盤寬下兩行仍讀得出）
+    nm.className = 'pz-name' + (name.length > 7 ? ' sm' : (name.length > 4 ? ' md' : ''));
+    nm.textContent = name;
+    var seat = document.createElement('div');
+    seat.className = 'pz-seat';
+    seat.textContent = t('bs_seat', { n: slot.no });
+
+    cloth.appendChild(rod);
+    cloth.appendChild(nm);
+    cloth.appendChild(seat);
+
+    if (bonusLabel) {
+      var pill = document.createElement('div');
+      pill.className = 'pz-bonus';
+      var bt = document.createElement('b');
+      bt.textContent = bonusLabel;
+      pill.appendChild(bt);
+      if (bonusName) {
+        var bn = document.createElement('span');
+        bn.textContent = bonusName;
+        pill.appendChild(bn);
+      }
+      cloth.appendChild(pill);
+    }
+
+    var cord = document.createElement('i');
+    cord.className = 'pz-cord';
+    cloth.appendChild(cord);
+
+    wrap.appendChild(cloth);
+    wrap.setAttribute('role', 'img');
+    wrap.setAttribute('aria-label', name + ' · ' + seat.textContent +
+      (bonusLabel ? ' · ' + bonusLabel + (bonusName ? ' ' + bonusName : '') : ''));
+
+    slot.card.refs.oeWrap.appendChild(wrap);
+    slot.prizeEl = wrap;
+    slot.prizeSig = sig;
+  }
+
+  /** 按當前快照重算每一席該不該有幕、幕上寫什麼。instant = 強制重繪（切語言）不重播動畫 */
+  function syncPrizes(d, instant) {
+    if (!d || !d.locked || d.number == null) { clearPrizes(); return; }
+
+    var bySeat = Object.create(null);
+    (d.players || []).forEach(function (p) {
+      if (p && p.submitted && p.seatNo != null) bySeat[Number(p.seatNo)] = p;
+    });
+
+    var bonusOn = !!(d.bonus && d.bonus.triggered);
+    var bonusName = bonusOn ? prizeText(d.bonus.title) : '';
+    var locale = window.I18N.getLocale();
+
+    for (var i = 0; i < slots.length; i++) {
+      var slot = slots[i];
+      var p = bySeat[slot.no];
+      // 空席 / 只留了草稿的人：这一局他没拿到任何东西，不能有幕
+      // （全员加奖只发给人，不发给定席位——否则空盘上会挂出一份没人领的奖品）
+      var tier = p ? tierOfPlayer(p, d) : '';
+      if (!tier) { dropPrize(slot); continue; }
+
+      var cfg = d.prizes ? d.prizes[tier] : null;
+      var name = hasPrize(cfg) ? prizeText(cfg.title) : '';
+
+      // 檔位沒配獎品、本輪也沒觸發加獎：這一席不該有幕（不留空幕，也不寫「未中」佔位）
+      if (!name && !bonusOn) { dropPrize(slot); continue; }
+
+      // 檔位沒配但觸發了加獎：幕上直接寫加獎品，不另掛標籤（避免出現「未猜中 + 加獎」的怪組合）
+      var label = bonusOn ? t('bs_prizeBonus') : '';
+      if (!name) { name = bonusName || label; label = ''; }
+
+      var sig = [tier, name, bonusOn ? 1 : 0, bonusOn ? bonusName : '', locale].join('|');
+      paintPrize(slot, sig, name, label, bonusName, i * 42, instant);
+    }
+  }
+
+  /** 玩家落到哪个席位：认席号，不认下标（席号可能不连续）；对不上（理论上不会）就补第一个空位 */
   function seatIndex(p, want) {
     var no = Number(p.seatNo);
     if (Number.isInteger(no)) {
@@ -812,7 +955,10 @@
     }
 
     if (curRound != null && d.round !== curRound) {
-      // 新一轮：整块桌面清回空盘
+      // 新一轮：整块桌面清回默认棋盘，只留一条「第 N 轮开始」
+      // 奖品格也在这一帧拆掉——ensureSeats 有号段缓存、不重建 DOM，
+      // 不显式删的话上一局的幕会原样挂到下一局的盘面上（层叠累积 / 串座都从这里来）。
+      clearPrizes();
       cards.clear();
       slots.forEach(function (s) { s.pid = null; paintEmpty(s.card); });
     }
@@ -823,6 +969,7 @@
 
     renderBar(d);
     syncCards(d.players || [], d);
+    syncPrizes(d, !!force);   // 開獎後蓋幕；未開獎 / 撤銷開獎 → 清空
     if (force) {
       // 切语言后重绘（选择没变，diff 不会触发），让「单数羊 / 双数羊 / 羊」跟上
       var byId = Object.create(null);
