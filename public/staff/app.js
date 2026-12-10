@@ -11,8 +11,13 @@
   var loggedIn = false;         // 是否已通过员工登录（控制顶栏入口显隐）
   var me = { username: '', role: 'staff', displayName: '' }; // 当前登录账号（决定管理入口可见）
   var pwdTargetSid = '';        // 待切换的目标场次（口令弹层的上下文）
+  var fsHandle = null;          // 全屏开关（shared/fullscreen.js）
   window.I18N.init({ storageKey: 'oe_staff_locale' });
   var t = window.I18N.t;
+
+  if (window.FullscreenToggle) {
+    fsHandle = window.FullscreenToggle.create({ host: '.top-right', t: t });
+  }
 
   var $ = function (id) { return document.getElementById(id); };
 
@@ -49,6 +54,7 @@
     var unit = t('sheepUnit');
     document.querySelectorAll('#numGrid .u').forEach(function (el) { el.textContent = unit; });
     updateLangButton();
+    if (fsHandle) fsHandle.update();
   }
 
   var toastTimer = null;

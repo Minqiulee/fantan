@@ -52,6 +52,7 @@
   var cards = new Map();  // pid -> 该玩家所在的盘面 { el, refs, sig, locked }
   var slots = [];         // 铺开的席位（按席号升序）{ el, tag, card, pid, no }
   var seatKey = '';       // 当前铺开的号段（"1,2,3,5,6,8"），变了才重建
+  var fsHandle = null;    // 全屏开关（shared/fullscreen.js）
 
   var t = window.I18N.t;
   var $ = function (id) { return document.getElementById(id); };
@@ -95,6 +96,7 @@
     });
     document.title = t('brand') + ' · ' + t('bs_tag');
     updateLangButton();
+    if (fsHandle) fsHandle.update();
   }
 
   var lastPayload = null;
@@ -1135,6 +1137,11 @@
   document.addEventListener('visibilitychange', function () {
     if (!document.hidden && sid) { startStream(); poll(); }
   });
+
+  // 全屏入口与状态同步交给共享模块；盘面几何在进出全屏时重算
+  if (window.FullscreenToggle) {
+    fsHandle = window.FullscreenToggle.create({ host: '.bar-r', t: t, onLayout: relayout });
+  }
 
   applyStaticI18n();
   layout();

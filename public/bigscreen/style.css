@@ -612,6 +612,17 @@ body {
 .lang-btn:active { transform: scale(.96); }
 .lang-btn:focus-visible { outline: 2px solid var(--gold); outline-offset: 2px; }
 
+/* 全屏按钮：只覆盖共享样式里的几个变量，按钮本体与状态逻辑都在 shared/fullscreen.js|css */
+.bar-r { --fs-fg: var(--muted); --fs-bg: rgba(28, 7, 11, .55); --fs-border: var(--line); --fs-size: 1.9em; }
+.fs-btn .fs-ico { width: 1.08em; height: 1.08em; }
+/* 页脚的提示向上浮，不挡住上方盘面 */
+.bar-r .fs-tip { top: auto; bottom: calc(100% + 6px); }
+
+/* 大屏不允许整页滚动；席位溢出仍由 .seats 自己滚 */
+html.fs-on, html.fs-on body,
+html:fullscreen, html:-webkit-full-screen,
+html:fullscreen body, html:-webkit-full-screen body { overflow: hidden; }
+
 .clock { font-variant-numeric: tabular-nums; letter-spacing: .1em; color: rgba(214, 186, 148, .8); white-space: nowrap; }
 
 /* ---------- 窄屏 / 竖屏：环形铺不开，改成一列网格 ----------
@@ -648,7 +659,8 @@ body {
 .board.is-grid .seat-head { bottom: calc(100% + .3em); gap: .2em; }
 .board.is-grid .seat-tag { font-size: 1.42em; }
 .board.is-grid .bar {
-  position: static; gap: 8px;
+  /* relative 而非 static：全屏失败提示 .fs-tip 要锚在页脚上方 */
+  position: relative; gap: 8px;
   padding: 0 clamp(12px, 3.6vw, 22px);
   border-top: 1px solid rgba(216, 176, 112, .18);
   background: rgba(16, 4, 8, .72);

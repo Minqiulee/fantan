@@ -132,6 +132,10 @@
       bs_hit: '命中',
       bs_prizeBonus: '全员加奖',
       bs_langSwitch: '切换到{lang}',
+      fsEnter: '全屏显示',
+      fsExit: '退出全屏',
+      fsUnsupported: '当前浏览器不支持全屏',
+      fsFailed: '全屏切换失败，请重试',
 
       connLost: '⚠ 连接中断，正在重试…',
       logout: '退出登录',
@@ -575,6 +579,10 @@
       bs_hit: '命中',
       bs_prizeBonus: '全員加獎',
       bs_langSwitch: '切換到{lang}',
+      fsEnter: '全屏顯示',
+      fsExit: '退出全屏',
+      fsUnsupported: '當前瀏覽器不支援全屏',
+      fsFailed: '全屏切換失敗，請重試',
 
       connLost: '⚠ 連接中斷，正在重試…',
       logout: '退出登入',
@@ -1038,6 +1046,10 @@
       bs_hit: 'Hit',
       bs_prizeBonus: 'Bonus for all',
       bs_langSwitch: 'Switch to {lang}',
+      fsEnter: 'Enter fullscreen',
+      fsExit: 'Exit fullscreen',
+      fsUnsupported: 'Fullscreen is not supported in this browser',
+      fsFailed: 'Could not switch fullscreen, please retry',
 
       connLost: '⚠ Connection lost, retrying…',
       logout: 'Log out',

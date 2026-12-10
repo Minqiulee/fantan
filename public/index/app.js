@@ -8,6 +8,7 @@
   /* 连点合并窗口：停手 250ms 后才上报，只发最后一次。
      注意与服务端 server.js 的 DRAFT_BCAST_MS（广播合并窗口）是两回事，不要合并成一个值。 */
   var DRAFT_DEBOUNCE_MS = 250;
+  var fsHandle = null;    // 全屏开关（shared/fullscreen.js）
 
   /** 读取本地绑定，过期或结构不对一律视为无绑定 */
   function loadBind() {
@@ -149,6 +150,11 @@
   window.I18N.init({ storageKey: 'oe_lang' });
   var t = window.I18N.t;
 
+  // 全屏按钮挂在顶栏右侧；文案与其余静态文案一样随 I18N 切换
+  if (window.FullscreenToggle) {
+    fsHandle = window.FullscreenToggle.create({ host: '.top-right', t: t });
+  }
+
   var $ = function (id) { return document.getElementById(id); };
 
   /* ---------- i18n ---------- */
@@ -207,6 +213,8 @@
 
     // 相机状态行文案随语言重算（该行由脚本维护，无 data-i18n）
     paintCamState();
+
+    if (fsHandle) fsHandle.update();
   }
 
   /* ---------- Toast ---------- */

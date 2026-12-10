@@ -17,10 +17,15 @@
   var sid = '';
   var sessions = [];
   var me = { username: '', role: '', displayName: '' };   // 当前登录的管理员账号
+  var fsHandle = null;   // 全屏开关（shared/fullscreen.js）
 
   window.I18N.init({ storageKey: 'oe_staff_locale' });   // 与员工端共用语言偏好
   var t = window.I18N.t;
   var $ = function (id) { return document.getElementById(id); };
+
+  if (window.FullscreenToggle) {
+    fsHandle = window.FullscreenToggle.create({ host: '.top-right', t: t });
+  }
 
   var LANG_LABEL = { 'zh-HK': '繁體', 'zh-CN': '简体', 'en-US': 'EN' };
 
@@ -39,6 +44,7 @@
     });
     document.title = t('brand') + ' · ' + t('adminTag');
     updateLangButton();
+    if (fsHandle) fsHandle.update();
   }
 
   $('langBtn').addEventListener('click', function () {
