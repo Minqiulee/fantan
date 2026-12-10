@@ -14,6 +14,7 @@
  *   node scripts/member-decrypt.mjs 'mid:v1:...'                     # 单条
  *   node scripts/member-decrypt.mjs --env .env 'mid:v1:...'           # 从 .env 取密钥
  *   node scripts/member-decrypt.mjs --env .env --file enc.txt          # 批量（每行一条）
+ *   node scripts/member-decrypt.mjs --env .env --csv 导出.csv --column 会员号密文  # 直接读导出的列
  *   cat enc.txt | node scripts/member-decrypt.mjs --env .env -          # 管道
  *   node scripts/member-decrypt.mjs --dek <base64-32B> 'mid:v1:...'     # 裸 DEK 直给
  *   node scripts/member-decrypt.mjs --env .env --ref m_3f2a... 'mid:v1:...'  # 顺带校验身份
@@ -73,6 +74,8 @@ const HELP = `
   密文 ...              一条或多条 mid:v<版本>:<iv>:<ct>:<tag>
   -                     从 stdin 读（每行一条，忽略空行与 # 开头的注释）
   --file <路径>         从文件读密文，每行一条
+  --csv <路径>          从导出 CSV 直接取一列（RFC 4180 解析，能处理引号内逗号/换行/BOM）
+  --column <列名|序号>  配 --csv 用：列名（如「会员号密文」）或 1 起的列序号
 
 密钥:
   --dek <值>            裸 DEK（base64，32 字节）；多版本写 v1:<b64>,v2:<b64>
@@ -95,6 +98,7 @@ const HELP = `
 示例:
   node scripts/member-decrypt.mjs --env .env 'mid:v1:xxxxxxxx:yyyy:zzzz'
   node scripts/member-decrypt.mjs --env .env --file enc.txt --json
+  node scripts/member-decrypt.mjs --env .env --csv archive-detail.csv --column 会员号密文 --out plain.txt
   node scripts/member-decrypt.mjs --env .env --ref m_3f2a1b... 'mid:v1:...'
   MEMBER_ID_DEK_1=... node scripts/member-decrypt.mjs 'mid:v1:...'
 `;
@@ -107,7 +111,8 @@ function takeValue(argv, i, flag) {
 
 function parseArgs(argv) {
   const out = {
-    inputs: [], file: '', dek: '', wrapped: '', privateKey: '', envs: [], pepper: '',
+    inputs: [], file: '', csv: '', column: '', envs: [], pepper: '',
+    dek: '', wrapped: '', privateKey: '',
     refs: [], json: false, out: '', quiet: false, verbose: false, selftest: false, help: false
   };
 
@@ -120,6 +125,8 @@ function parseArgs(argv) {
       case '--quiet': out.quiet = true; break;
       case '--verbose': out.verbose = true; break;
       case '--file': out.file = takeValue(argv, ++i, a); break;
+      case '--csv': out.csv = takeValue(argv, ++i, a); break;
+      case '--column': out.column = takeValue(argv, ++i, a); break;
       case '--out': out.out = takeValue(argv, ++i, a); break;
       case '--env':
         for (const p of String(takeValue(argv, ++i, a)).split(',')) {
@@ -443,6 +450,20 @@ function collectInputs(cli) {
       items.push({ cipher: line, where: cli.file + ' 第 ' + (idx + 1) + ' 行' });
     });
   }
+  if (cli.csv) {
+    if (!cli.column) {
+      throw usageError('--csv 需要配 --column', '例：--csv 导出.csv --column 会员号密文');
+    }
+    const { items: csvItems, skipped } = readCsvColumn(cli.csv, cli.column);
+    items.push(...csvItems);
+    if (skipped.length) {
+      cli.csvSkipped = skipped.length;
+      if (cli.verbose) {
+        process.stderr.write('[csv] ' + skipped.length + ' 行该列为空，已跳过（第 '
+          + skipped.slice(0, 10).join(', ') + (skipped.length > 10 ? ' …' : '') + ' 行）\n');
+      }
+    }
+  }
   const wantsStdin = cli.inputs.includes('-') || (!items.length && !process.stdin.isTTY);
   if (wantsStdin) {
     readLines('', true).forEach((line, idx) => {
@@ -450,6 +471,133 @@ function collectInputs(cli) {
     });
   }
   return items;
+}
+
+/* ---------------- CSV 读取（--csv） ---------------- */
+
+/**
+ * 解析 CSV，返回「记录行 → 字段数组」。
+ *
+ * 为什么不用 split(','):会员号来自二维码原文，可能包含逗号、引号甚至换行
+ * （服务端 buildCsv 会按 RFC 4180 加引号、内部引号双写）。用 split 切会把
+ * 一条记录拆成两半，然后把半截密文喂进解密——报错还算好的，怕的是错位之后
+ * 解出来的是**另一个人的**会员号。所以这里老老实实按 RFC 4180 逐个字符走。
+ *
+ * 顺带处理：
+ *   - UTF-8 BOM（服务端导出固定带 BOM，否则第一列的列名会变成 '\ufeff会员号'）
+ *   - CRLF / LF 混用
+ *   - 引号内的换行与逗号
+ */
+function parseCsv(text) {
+  let s = String(text);
+  if (s.charCodeAt(0) === 0xfeff) s = s.slice(1);   // 剥 BOM
+
+  const records = [];
+  let row = [];
+  let field = '';
+  let inQuotes = false;
+  let i = 0;
+
+  while (i < s.length) {
+    const ch = s[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (s[i + 1] === '"') { field += '"'; i += 2; continue; }  // 双写的引号
+        inQuotes = false; i += 1; continue;
+      }
+      field += ch; i += 1; continue;
+    }
+    if (ch === '"') { inQuotes = true; i += 1; continue; }
+    if (ch === ',') { row.push(field); field = ''; i += 1; continue; }
+    if (ch === '\r' || ch === '\n') {
+      // 吃掉 CRLF 里的 LF
+      if (ch === '\r' && s[i + 1] === '\n') i += 2;
+      else i += 1;
+      row.push(field); field = '';
+      records.push(row); row = [];
+      continue;
+    }
+    field += ch; i += 1;
+  }
+  // 末行没有换行符时补上；但整体以换行结尾时不要多出一条空记录
+  if (field !== '' || row.length) { row.push(field); records.push(row); }
+  return records;
+}
+
+/** 列名归一：去空白、去 BOM 残留，便于「会员号密文」这种中文列名稳定匹配。 */
+function normalizeHeaderName(v) {
+  return String(v == null ? '' : v).replace(/^\ufeff/, '').trim();
+}
+
+/**
+ * 从 CSV 的指定列取出所有非空值。
+ * 列可用列名（推荐）或 1 起的序号指定；列名找不到直接报错并列出实际列头，
+ * 免得运维对着一个拼错的列名反复试。
+ */
+function readCsvColumn(path, column) {
+  let text;
+  try {
+    text = fs.readFileSync(path, 'utf8');
+  } catch (e) {
+    throw usageError('--csv 文件读不出来：' + path + '（' + e.code + '）');
+  }
+  const records = parseCsv(text);
+  if (!records.length) throw usageError('--csv 文件是空的：' + path);
+
+  const header = records[0].map(normalizeHeaderName);
+  let index = -1;
+  if (/^\d+$/.test(column)) {
+    index = Number(column) - 1;
+    if (index < 0 || index >= header.length) {
+      throw usageError('--column ' + column + ' 超出范围（该文件共 ' + header.length + ' 列）');
+    }
+  } else {
+    index = header.indexOf(normalizeHeaderName(column));
+    if (index < 0) {
+      throw usageError(
+        'CSV 里没有名为「' + column + '」的列',
+        '实际列头：' + header.join(' / ')
+      );
+    }
+  }
+
+  const items = [];
+  const skipped = [];
+  for (let r = 1; r < records.length; r += 1) {
+    const cells = records[r];
+    // 整行皆空（尾部空行等）跳过
+    if (!cells.some((c) => String(c).trim() !== '')) continue;
+    if (cells.length !== header.length) {
+      throw decryptError(
+        path + ' 第 ' + (r + 1) + ' 行字段数 ' + cells.length + ' 与列头 ' + header.length + ' 不符',
+        '文件可能被 Excel 另存过或手工改坏；对照列头确认哪一行少了/多了逗号'
+      );
+    }
+    const value = normalizeHeaderName(cells[index]);
+    if (!value) { skipped.push(r + 1); continue; }   // 历史归档行 member_enc 为空
+    items.push({ cipher: value, where: path + ' 第 ' + (r + 1) + ' 行' });
+  }
+
+  // 列选错了要在**列名阶段**就拦下，而不是每行报一次错刷屏。
+  // 最常见的误选是把「会员号」列（ref）当密文列——ref 永不可逆，早点说清楚。
+  if (items.length && items.every((it) => String(it.cipher).startsWith(REF_PREFIX))) {
+    const guess = header.find((h) => /密文|member_enc/i.test(h));
+    throw usageError(
+      '「' + header[index] + '」列是盲索引 ref（' + REF_PREFIX + '…），不是密文，解不出原文',
+      guess
+        ? '这一列解不回去。改用 --column ' + guess + '（导出文件里的密文列）'
+        : '导出文件里没有密文列。确认导出的是含「会员号密文」列的新版本 CSV'
+    );
+  }
+
+  if (!items.length) {
+    throw usageError(
+      '「' + (header[index] || column) + '」列里没有任何非空值'
+      + (skipped.length ? '（' + skipped.length + ' 行该列为空）' : ''),
+      '加密改造之前的历史归档行该列为空（不回填），确认取的是含密文的新导出'
+    );
+  }
+  return { items, skipped };
 }
 
 /* ---------------- 输出 ---------------- */

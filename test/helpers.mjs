@@ -13,8 +13,12 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { Client } from 'pg';
+import { createRequire } from 'node:module';
 
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+
+/** lib/ 下是 CommonJS，测试是 ESM：显式 require 回来，不为了一个 import 去改 lib。 */
+const memberId = createRequire(import.meta.url)('../lib/member-id.js');
 
 /**
  * 会员号加密的测试密钥：每个测试进程自己生成一套（RSA 2048 够快，生产用 3072）。
@@ -52,6 +56,19 @@ export function memberRef(plain) {
 export function memberMaskedId(plain) {
   const chars = Array.from(plain);
   return chars.length <= 3 ? '****' : '****' + chars.slice(-3).join('');
+}
+
+/**
+ * 用测试密钥解开一条 `mid:v<n>:…` 密文，返回会员号原文。
+ *
+ * 与生产同一套 lib/member-id.js（createCodec 显式吃 env，不读 process.env），
+ * 所以断言「导出里的密文能还原成原文」验证的是真实解密路径，不是另写一份解密。
+ * 密钥版本必须在 MEMBER_KEY 里 —— 缺版本会抛 KeyConfigError，这里如实往外抛。
+ */
+const CODEC = memberId.createCodec(MEMBER_KEY);
+
+export function openMember(enc) {
+  return CODEC.open(enc);
 }
 
 export const ADMIN_USERNAME = 'admin';

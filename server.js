@@ -1956,12 +1956,16 @@ function buildCsv(header, rows) {
  * 「锁定人」是该轮开奖的操作账号（与操作日志同源，空 = 无记录）。
  * 「会员号」列的**内容已变**：现在输出盲索引令牌 m_xxxx（不可逆、跨场次稳定），
  *   不再是二维码原文。列名保持不变（改名会打断按列名解析的下游），语义见 docs/member-id-encryption.md。
- * 末列「规则版本」是该轮所用规则（奖品四档 + 特殊数字）的版本号：
- *   取自场次开场时锁定的那一版，空 = 版本化之前的历史行（当时没有版本概念）。 */
+ * 「规则版本」是该轮所用规则（奖品四档 + 特殊数字）的版本号：
+ *   取自场次开场时锁定的那一版，空 = 版本化之前的历史行（当时没有版本概念）。
+ * 末列「会员号密文」是 member_enc 原文（`mid:v<n>:…`），供授权复原时喂给
+ *   scripts/member-decrypt.mjs。**追加在末尾，不改动前面任何列的位置**：
+ *   ref 仍是唯一的关联键（密文每次加密结果不同，跨行不可比），密文只做一次性解密。
+ *   导出文件因此含可反解数据，按敏感文件管控（见 docs/member-id-encryption.md §9）。 */
 const CSV_DETAIL_HEADER = [
   '场次ID', '场次名称', '场次序号', '轮次号', '开奖数字', '开奖单双',
   '锁定时间', '归档时间', '会员号', '预测单双', '预测数字', '是否提交',
-  '单双命中', '数字命中', '登记时间', '提交时间', '锁定人', '规则版本'
+  '单双命中', '数字命中', '登记时间', '提交时间', '锁定人', '规则版本', '会员号密文'
 ];
 const CSV_ROUND_HEADER = [
   '场次ID', '场次名称', '场次序号', '轮次号', '开奖数字', '开奖单双',
@@ -3127,7 +3131,9 @@ async function handleApi(req, res, url) {
         fmtArchiveTime(r.registered_at),
         fmtArchiveTime(r.submitted_at),
         r.locked_by || '',
-        r.rule_version == null ? '' : Number(r.rule_version)
+        r.rule_version == null ? '' : Number(r.rule_version),
+        // member_enc 为 NULL 只会出现在加密改造之前的历史归档行（不回填），如实留空
+        r.member_enc || ''
       ]);
     }
 

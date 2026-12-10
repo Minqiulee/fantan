@@ -62,7 +62,7 @@ env: RSA 私钥 + RSA-OAEP 包裹后的 DEK
 | `server.js` | `/api/scan` | 入口处 `content → ref / enc / maskedId`；玩家与身份档案建档时三者一起写 |
 | `server.js` | `buildStatePayload` / `publicPlayers` / `bigscreenPlayers` | 负载里 `id = ref`，新增 `maskedId`；`me` 同样 |
 | `server.js` | `/api/confirm` | 现场补建的 `identity` 条目带上 `enc` |
-| `server.js` | `/api/archive/export.csv` | 会员号列输出 `ref`（`member_id` 本身就是 ref，无需折算） |
+| `server.js` | `/api/archive/export.csv` | 会员号列输出 `ref`（`member_id` 本身就是 ref，无需折算）；**末尾追加「会员号密文」列**输出 `member_enc` |
 | `server.js` | `start()` | 启动即校验密钥，缺配置直接退出，不做明文兜底 |
 | `public/staff/app.js` | 结果表 / 本轮名单 | `esc(p.id)` → `esc(p.maskedId \|\| p.id)` |
 | `public/bigscreen/app.js` | 玩家卡片 | 展示 `p.maskedId`（`data-pid` 仍是 ref，用于增量 diff） |
@@ -119,9 +119,14 @@ ALTER TABLE round_archive_entry ADD COLUMN IF NOT EXISTS member_enc TEXT;
 
 ### 4.3 `GET /api/archive/export.csv`
 
-- **列名与列序不变**（列头是下游契约，不改名）。
+- **列名与列序不变**（列头是下游契约，不改名）；唯一改动是**末尾追加**「会员号密文」列。
 - 「会员号」列的**内容**从原文变成 ref。归档表里存的就是 ref，导出不再做任何折算。
-- 影响：需要按会员号关联下游数据的脚本，要么改用 ref 作为关联键（推荐，稳定且不泄露），要么走授权复原（当前未提供在线接口，见 §9）。
+- 末列「会员号密文」= `round_archive_entry.member_enc` 原文（`mid:v<n>:…`），供 `scripts/member-decrypt.mjs` 直接解密：
+  `node scripts/member-decrypt.mjs --file 密文列.txt --env .env --out plain.txt`。
+  加密改造之前的历史归档行该列为空（不回填）。
+- **ref 仍是唯一关联键**，密文不是：AES-GCM 随机化，同一个人每次加密结果都不同，
+  跨行、跨场次、跨次导出都无法比较。需要按人关联一律用 ref。
+- 影响：需要按会员号关联下游数据的脚本，要么改用 ref 作为关联键（推荐，稳定且不泄露），要么走授权复原（见 §9）。
 
 ### 4.4 不兼容点（一次性）
 
@@ -285,7 +290,7 @@ MEMBER_ID_KEY_VERSION=1   # 回退写入版本（v2 的行仍可读，因为 v2 
 1. **不存在明文历史行，因此没有明文兼容路径。** 代价是：如果库里真出现一行 `member_enc IS NULL`（人为改库、迁移脚本写错、从别的环境导入），该场次会**直接打不开**并报 `缺少密文`。这是有意的——静默猜测只会让身份线错得更隐蔽。排查语句见 §7.2 第 2/3 条。
 
 2. **展示层是「脱敏」不是「密文」，也不是 ref**。大屏/员工端/玩家端统一显示 `****123`（保留末 3 位）：密文铺到屏上既不可读也会被截图带走，ref 虽然不可逆但跨场次稳定，摆上公屏等于长期身份档案。若合规口径要求「展示密文」，改 `mask()` 一处即可。**注意末 3 位相同的两个人 maskedId 会撞**，唯一标识始终是 ref（因此对账 CSV 仍导出 ref，不用 maskedId）。
-3. **导出不再含原文**。需要「导出即给原文」的场景（比如把名单交回业务方）当前没有接口；要做就单独加一个 `admin` + 写审计 + 二次确认的复原接口，不要在 CSV 里开口子。
+3. **导出文件现在含可反解数据（`member_enc`）**。对账 CSV 末列是密文，拿到文件 + 密钥即可还原全部会员号，所以**导出文件的管控等级等同明文名单**：只写本地或受控目录（脚本一律用 `--out` 落 0600 文件，不要回显到终端/CI 日志）、不进共享盘与 IM、用完即删、导出动作已有 `export_archive` 审计可追溯。若某场景明确不需要复原能力，导出后立即删掉该列再分发。**不要**为了让文件「干净」而把 ref 也换成密文——那会同时毁掉关联键与可解密性。
 4. **加密不等于「拖库也无所谓」**。攻击者拿到库 + env 就能解密；本方案的作用是把「明文裸奔」变成「必须同时拿到密钥」，密钥与数据分离（secret 平台 / KMS）才是关键。
 5. **`identity` 的 ref 与 `player` 的 ref 必须同一套 pepper**，否则同一个人会被当成两个人。多实例必须共享同一份 env。
 6. **`member_enc` 长度会涨**：AES-GCM 每条 58 字符（≈46 字节），一场 500 人约 23 KB，可忽略；这也是没选「每行一次 RSA」的原因之一。
