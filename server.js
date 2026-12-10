@@ -1187,12 +1187,14 @@ async function bootstrapAccounts() {
       if (problem) {
         console.error('✖ ADMIN_PASSWORD 不合法（' + problem + '），未创建管理员');
       } else {
-        await db.createAccount({
+        const created = await db.createAccount({
           username, displayName: '管理员', role: ROLE_ADMIN,
-          passwordHash: hashPassword(password), createdBy: 'bootstrap'
+          passwordHash: hashPassword(password), createdBy: 'bootstrap', ifAbsent: true
         });
-        console.log('[account] 已创建初始管理员: ' + username +
-          (process.env.ADMIN_PASSWORD ? '' : '（使用默认密码，请登录后立即修改）'));
+        if (created) {
+          console.log('[account] 已创建初始管理员: ' + username +
+            (process.env.ADMIN_PASSWORD ? '' : '（使用默认密码，请登录后立即修改）'));
+        }
       }
     }
   }
@@ -1290,9 +1292,15 @@ function checkPlayerPassword(input) {
 async function loadBindSecret() {
   let v = await db.getConfig('player_bind_secret');
   if (!v || v.length < 32) {
-    v = crypto.randomBytes(32).toString('hex');
-    await db.setConfig('player_bind_secret', v);
-    console.log('[player] 已生成场次绑定签名密钥（仅存于数据库，不对外暴露）');
+    // 并发冷启动时每个实例都会生成一份候选值：只在键不存在时写入，后到的实例
+    // 读回先写的那一份。不能用 upsert —— 覆盖会让先启动实例已签发的令牌全部失效。
+    const candidate = crypto.randomBytes(32).toString('hex');
+    const r = await db.insertConfigIfAbsent('player_bind_secret', candidate);
+    if (!r.value) throw new Error('player_bind_secret 写入后读不回来');
+    v = r.value;
+    console.log(r.inserted
+      ? '[player] 已生成场次绑定签名密钥（仅存于数据库，不对外暴露）'
+      : '[player] 复用其他实例生成的场次绑定签名密钥');
   }
   bindSecret = Buffer.from(v, 'hex');
 }
@@ -3295,10 +3303,12 @@ async function handleApi(req, res, url) {
     if (await db.getAccountWithSecret(username)) {
       return json(res, 409, { ok: false, code: 'username_taken' });
     }
-    await db.createAccount({
+    const created = await db.createAccount({
       username, displayName, role,
       passwordHash: hashPassword(String(body.password)), createdBy: admin.username
     });
+    // 并发下可能刚好被别人建走（预检查之后、INSERT 之前）：如实回 409，别假装成功
+    if (!created) return json(res, 409, { ok: false, code: 'username_taken' });
     await audit(req, admin, 'account_create', {
       target: username, detail: { role, displayName }
     });
@@ -3811,12 +3821,20 @@ async function start() {
   const listenConfig = db.resolveListenConfig();
 
   try {
-    await db.initDb();        // 幂等建表（缺失的表 / 新增的列，不改既有数据）
-    await loadBindSecret();   // 绑定令牌签名密钥（存 app_config，重启复用）
-    // 规则版本要先于场次就绪：新建场次会锁定「当时的最新一版」，
-    // bootstrapRules 保证至少有一版，并把版本化之前建的场次挂到最早一版
-    await bootstrapRules();
-    await bootstrapAccounts(); // 保证库里至少有一个管理员
+    // 启动期 bootstrap 全部是「先查后写」（建表 / 绑定密钥 / 规则版本 / 初始管理员）。
+    // 多实例同时冷启动时，只有整段串起来才是安全的：单看建表有锁，但「查管理员数为 0
+    // 再 INSERT」在没有锁的情况下，4 个实例会一起去建，后到的撞 staff_account_pkey。
+    // db.withInitLock 走一条独立的会话模式连接（不占应用池）且可重入，所以这里再包
+    // 一层不会和内部的 initDb 抢同一把锁。绑定密钥与初始管理员在 SQL 层也各自幂等
+    // （ON CONFLICT DO NOTHING），锁万一失效也不会分叉或撞主键。
+    await db.withInitLock(async () => {
+      await db.initDb();        // 幂等建表（缺失的表 / 新增的列，不改既有数据）
+      await loadBindSecret();   // 绑定令牌签名密钥（存 app_config，重启复用）
+      // 规则版本要先于场次就绪：新建场次会锁定「当时的最新一版」，
+      // bootstrapRules 保证至少有一版，并把版本化之前建的场次挂到最早一版
+      await bootstrapRules();
+      await bootstrapAccounts(); // 保证库里至少有一个管理员
+    });
     // 发布通道要先于 store 建好：store 每次提交都会通过它广播给其他实例
     pubsub = createPubSub({ ...listenConfig, instanceId: INSTANCE_ID });
     store = createStore({ db, pubsub, maxEntries: cacheMaxEntries() });

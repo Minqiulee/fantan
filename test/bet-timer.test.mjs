@@ -5,7 +5,8 @@
  *   1. 员工端「开始本局」后服务端给出本轮下注窗口（me.bet），截止时间 = 开局时刻 + 窗口长度；
  *      开局之后才登记的玩家继承同一个起点，所有人同时截止；
  *   2. 倒计时结束前可以只选一项（单双或数字）就提交，提交后窗口不会重置（界面继续计时）；
- *   3. 超时之后人工提交一律 409 bet_closed；
+ *   3. 截止之后人工提交一律 409：已提交的人是 already_submitted（不许改答案），
+ *      未提交且还没被扫描器关单的人是 bet_closed；
  *   4. 超时仍未提交 → 服务端把草稿自动提交，值照原样（没选的那项留空）；
  *   5. 开奖判定逐项独立：没选的那一项按未中处理，不影响已选对的另一项。
  *
@@ -137,18 +138,37 @@ test('倒计时内可以只选单双就提交（部分选择）', async () => {
   assert.equal(s.body.me.bet.windowMs, WINDOW_MS);
 });
 
-test('超过截止时间再提交一律 bet_closed', async () => {
+/**
+ * bet_closed 的确定路径：**已经提交过**的人，窗口关闭后再提交一律 409。
+ *
+ * 为什么不用「超时且没选过」的人来测：那种人到期后会被 sweepAutoSubmit 关单
+ * （落 expiredAt），而提交入口对「已被超时关单」的人**故意放行一次补偿**
+ * （见 server.js /api/submit 里 closedByTimeout 那个分支）——因为那份选择是
+ * 截止那一刻就做出的、只是请求在路上。于是这条路径的结果取决于
+ * 「每秒一次的扫描器」和「测试的提交」谁先跑，是竞态：等待时间再长也会
+ * 因为扫描器一定先跑而稳定返回 200。要测 409 必须用不会被关单的人。
+ */
+test('已提交的人在窗口关闭后再改答案 → already_submitted', async () => {
   await freshStart();
   await scan(api, sid, ut, 'B3');
-  // 等到「窗口 + 在途容差」之后
+
+  // 窗口内正常提交一次（这份提交也让扫描器不会把他判成「超时未提交」）
+  const first = await submit('B3', '单', 3, 'idem-first-b3');
+  assert.equal(first.status, 200, '窗口内提交应成功：' + JSON.stringify(first.body));
+
+  // 等到窗口 + 在途容差之后，再改答案
   await sleep(WINDOW_MS + GRACE_MS + 400);
 
   const sub = await submit('B3', '双', 4, 'idem-late-b3');
-  assert.equal(sub.status, 409, '超时提交应被拒：' + JSON.stringify(sub.body));
-  assert.equal(sub.body.code, 'bet_closed');
+  assert.equal(sub.status, 409, '截止后改答案应被拒：' + JSON.stringify(sub.body));
+  // 服务端判定顺序是 already_submitted 先于 bet_closed（见 /api/submit），
+  // 所以这一条是可精确断言的，不该写成二选一。
+  assert.equal(sub.body.code, 'already_submitted', '已提交的人应走 already_submitted');
 
   const s = await state('B3');
-  assert.equal(s.body.me.submitted, false, '超时但没选过任何内容 → 不产生提交');
+  assert.equal(s.body.me.submitted, true, '先前的提交必须原样保留');
+  assert.equal(s.body.me.oddEven, '单', '截止后的改动不得覆盖已提交内容');
+  assert.equal(s.body.me.number, 3);
   // 截止状态同步给界面：窗口还在（开始过本局），但 open=false、remainMs=0
   assert.ok(s.body.me.bet, '开局过就必须给出窗口');
   assert.equal(s.body.me.bet.open, false);

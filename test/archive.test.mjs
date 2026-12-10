@@ -14,13 +14,13 @@ import assert from 'node:assert/strict';
 import {
   resetSchema, startServer, makeClient, withDb, freePort,
   ADMIN_USERNAME, login, unlock, scan, predict, confirm, resetRound, summary, exportCsv,
-  toTable, rowOf, memberRef
+  toTable, rowOf, memberRef, openMember
 } from './helpers.mjs';
 
 const CSV_DETAIL_HEADER = [
   '场次ID', '场次名称', '场次序号', '轮次号', '开奖数字', '开奖单双',
   '锁定时间', '归档时间', '会员号', '预测单双', '预测数字', '是否提交',
-  '单双命中', '数字命中', '登记时间', '提交时间', '锁定人', '规则版本'
+  '单双命中', '数字命中', '登记时间', '提交时间', '锁定人', '规则版本', '会员号密文'
 ];
 const CSV_ROUND_HEADER = [
   '场次ID', '场次名称', '场次序号', '轮次号', '开奖数字', '开奖单双',
@@ -177,6 +177,14 @@ describe('竞猜归档与对账', () => {
     assert.ok(!r.text.includes('M,003'), '导出不得包含会员号原文');
     for (const rec of table.records) {
       assert.match(rec['会员号'], /^m_[0-9a-f]{32}$/, '会员号列必须是盲索引令牌');
+      // 末列是 member_enc 密文：格式对得上，且能反解回原文（供 member-decrypt.mjs 使用）
+      assert.match(rec['会员号密文'], /^mid:v\d+:[A-Za-z0-9_-]+:[A-Za-z0-9_-]+:[A-Za-z0-9_-]+$/,
+        '末列必须是 mid:v<n>:… 五段密文');
+    }
+    // ref 与密文必须指向同一个人：按 ref 找到行，解出来就是那一行的会员号原文
+    for (const plain of ['M001', 'M002', 'M,003']) {
+      const row = rowOf(table, memberRef(plain));
+      assert.equal(openMember(row['会员号密文']), plain, '解密结果必须与 ref 指向同一个会员');
     }
 
     const m1 = rowOf(table, memberRef('M001'));

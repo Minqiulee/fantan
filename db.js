@@ -54,8 +54,9 @@
  *   - 事务模式下连接是被多客户端复用的，池子不宜开大：默认 max=5，
  *     用 DB_POOL_MAX 覆盖。
  */
-const { Pool } = require('pg');
+const { Pool, Client } = require('pg');
 const crypto = require('crypto');
+const { AsyncLocalStorage } = require('async_hooks');
 const memberId = require('./lib/member-id');
 // 席位固定为 6 个（1、2、3、5、6、8），不再有「默认值 / 上下界」—— 只有 SEAT_COUNT 一个值
 const { SEAT_COUNT, seatNos } = require('./lib/seats');
@@ -292,44 +293,78 @@ async function initAuditTable(p) {
 }
 
 /**
- * 建表互斥锁的 advisory lock key（任意固定大整数，只要全项目唯一即可）。
- * 取 'OEINITDB' 的 ASCII 拼成一个 64 位整数，避免与别处随手取的 key 撞车。
+ * 建表锁的 advisory lock key（任意固定大整数，只要全项目唯一即可）。
+ * 取 'OEINIT' 的 ASCII 拼成一个 64 位整数，避免与别处随手取的 key 撞车。
  */
 const INIT_DB_LOCK_KEY = 0x4f45494e4954; // 'OEINIT'
 
+/** 等锁上限：真有人卡在初始化里（或锁泄漏在后端上），启动要报错而不是无声挂起。 */
+const INIT_LOCK_WAIT_MS = 30000;
+
 /**
- * 拿到建表锁后执行 fn，结束（含异常）自动释放。
+ * 初始化互斥锁（会话级 advisory lock）。
  *
- * 为什么需要它：`CREATE TABLE IF NOT EXISTS` **不是原子操作**。多个实例同时冷启动时，
- * 它们都先查「表不存在」、再一起去建，其中一个会在系统目录
- * （pg_type / pg_class 的唯一索引）上撞车：
- *   duplicate key value violates unique constraint "pg_type_typname_nsp_index"
+ * 为什么需要它：**`CREATE TABLE IF NOT EXISTS` 不是原子操作，所有「先查后写」的
+ * 初始化都不是**。多个实例同时冷启动时，它们会同时看到「表不存在 / 没有管理员 /
+ * 没有绑定密钥」，然后一起去写，落到三种事故上：
+ *   - 建表撞系统目录唯一索引：duplicate key ... "pg_type_typname_nsp_index"
+ *   - 建管理员撞主键：duplicate key ... "staff_account_pkey"（count=0 都成立）
+ *   - 各实例各生成一份 bindSecret，互相签发的令牌全部失效（不报错，更难查）
  * 这是实测结果，不是理论推测：4 个实例同时启动，5 轮里每轮都有 3 个起不来。
  * 在 Fly 的 `auto_start_machines = true` 下，冷启动并发是常态，等于每次扩容都在掷骰子。
  *
- * 两个实现要点：
+ * 实现要点：
  *   1. **必须用会话级锁**（pg_advisory_lock）而不是事务级（pg_advisory_xact_lock）：
  *      建表不包在事务里（每条 DDL 自身隐式提交），事务级锁一出事务就没了。
- *   2. **必须独占一条连接**：advisory lock 属于「会话」，而池里的连接是共享的 ——
- *      从池里借、用完还回去，锁可能还挂在一条正在被别人使用的连接上。
- *      所以这里取一个专属 client，用完即还。
+ *   2. **必须独占一条真正的会话连接**：advisory lock 属于「会话」。
+ *      - 不能从池里借：多实例抢锁时，还回去的连接上可能还挂着未释放的锁。
+ *      - 更不能走事务模式 pooler（Supabase 6543）：它在语句之间换后端，锁可能落在
+ *        一条马上要被别人复用的后端上，解锁又打到另一条后端 —— 锁形同虚设。
+ *        所以这里按 resolveListenConfig() 的同一套规则（6543 → 5432）单开一条会话连接。
+ *      - 顺带的好处：锁不占应用连接池，`DB_POOL_MAX=1` 的小库也能完成启动。
+ *   3. **必须可重入**：启动流程（server.js start()）已持锁，`initDb()` 内部又会再调一次。
+ *      若嵌套调用去借第二条连接、再对同一把 advisory lock 调 pg_advisory_lock，
+ *      就会**自己等自己**（同一 key 已被本进程另一条会话占住），直到等锁超时。
+ *      因此用 AsyncLocalStorage 记录「本异步上下文已持锁」，嵌套调用直接复用外层 client。
+ *   4. **等锁要有上限**：锁被卡住的实例或泄漏的后端会话占着时，启动应失败退出，
+ *      而不是永久挂起，所以先设 lock_timeout（抢到锁后清零，避免误伤建表的等表锁）。
  *
  * 锁是「等」而不是「跳过」：并发启动时，后来的实例排队等前一个建完，
- * 然后它那一轮 CREATE ... IF NOT EXISTS 全部命中「已存在」，什么也不做。
+ * 然后它那一轮 CREATE ... IF NOT EXISTS / 查已有账号 全部命中「已存在」，什么也不做。
  * 单实例启动时这条锁没人竞争，代价是两次极轻的往返。
  */
+const INIT_LOCK_STORE = new AsyncLocalStorage();
+
 async function withInitLock(fn) {
-  const client = await getPool().connect();
+  // 重入：外层已持锁，直接复用它的 client，不再单开连接（否则会自己等自己）
+  const held = INIT_LOCK_STORE.getStore();
+  if (held) return fn(held.client);
+
+  // 会话模式连接（resolveListenConfig 会把 Supabase pooler 的 6543 改写成 5432）。
+  // 锁必须待在这条连接上，所以不能借用应用池里的连接。
+  const client = new Client(resolveListenConfig());
+  // 空闲期被 pooler / 数据库踢掉时不要冒泡成未捕获异常（与池的处理保持一致）
+  client.on('error', (e) => console.error('[db] 初始化锁连接错误:', e.message));
+  await client.connect();
   try {
-    await client.query('SELECT pg_advisory_lock($1)', [INIT_DB_LOCK_KEY]);
+    await client.query("SET lock_timeout = '" + INIT_LOCK_WAIT_MS + "'");
     try {
-      return await fn(client);
+      await client.query('SELECT pg_advisory_lock($1)', [INIT_DB_LOCK_KEY]);
+    } catch (e) {
+      throw new Error('等待初始化锁超过 ' + INIT_LOCK_WAIT_MS + 'ms'
+        + '（可能已有实例卡在初始化里）：' + e.message);
+    }
+    // 已拿到锁：恢复默认（0 = 无限等）。建表/加列本身也可能要等表锁，
+    // 不该被刚设的这个上限误伤。
+    await client.query('SET lock_timeout = 0');
+    try {
+      return await INIT_LOCK_STORE.run({ client }, () => fn(client));
     } finally {
-      // 释放失败不影响结果：连接归还/关闭时 Postgres 会自动释放该会话的锁
+      // 释放失败不影响结果：连接关闭时 Postgres 会自动释放该会话的锁
       await client.query('SELECT pg_advisory_unlock($1)', [INIT_DB_LOCK_KEY]).catch(() => {});
     }
   } finally {
-    client.release();
+    await client.end().catch(() => {});
   }
 }
 
@@ -1315,14 +1350,23 @@ async function getConfig(key) {
   return r.rows.length ? r.rows[0].value : null;
 }
 
-/** 写入一个配置项（upsert）。 */
-async function setConfig(key, value) {
-  const p = getPool();
-  await p.query(
+/**
+ * 只在键不存在时写入，返回最终生效的值（已存在则原样读回）。
+ *
+ * 为什么不用 upsert（`ON CONFLICT DO UPDATE`）：冷启动时每个实例都会生成一份候选
+ * 密钥，upsert 是「后写的赢」—— 先启动的实例内存里还是自己那份，两个实例签发的
+ * 令牌于是互相不认。`ON CONFLICT DO NOTHING` + 读回则谁先写谁生效，后来者复用同一份；
+ * 这层保证不依赖分布式锁，事务模式 pooler 下也同样成立。
+ */
+async function insertConfigIfAbsent(key, value) {
+  const r = await getPool().query(
     `INSERT INTO app_config (key, value, updated_at) VALUES ($1, $2, $3)
-     ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at`,
+     ON CONFLICT (key) DO NOTHING
+     RETURNING value`,
     [key, value, Date.now()]
   );
+  if (r.rows.length) return { inserted: true, value: r.rows[0].value };
+  return { inserted: false, value: await getConfig(key) };
 }
 
 /* ============================================================
@@ -1379,14 +1423,22 @@ async function countAccounts(filter = {}) {
   return r.rows[0].n;
 }
 
-async function createAccount({ username, displayName, role, passwordHash, createdBy }) {
+/**
+ * 新建员工账号。
+ * `ifAbsent=true` 时撞已有用户名不报错（冷启动并发建初始管理员用），
+ * 返回「这一次是否真的插入了」—— 没插入说明别的实例先建好了。
+ */
+async function createAccount({ username, displayName, role, passwordHash, createdBy, ifAbsent = false }) {
   const now = Date.now();
-  await getPool().query(
+  const r = await getPool().query(
     `INSERT INTO staff_account
        (username, display_name, role, status, password_hash, created_at, created_by, updated_at)
-     VALUES ($1,$2,$3,'active',$4,$5,$6,$5)`,
+     VALUES ($1,$2,$3,'active',$4,$5,$6,$5)
+     ${ifAbsent ? 'ON CONFLICT (username) DO NOTHING' : ''}
+     RETURNING username`,
     [username, displayName || '', role, passwordHash, now, createdBy || '']
   );
+  return r.rowCount > 0;
 }
 
 /** 改显示名 / 角色 / 状态。未传的字段保持原值。 */
@@ -1838,6 +1890,12 @@ async function archiveEntryRows(from, to, sessionId) {
 
 module.exports = {
   initDb,
+  /**
+   * 初始化互斥锁。启动期的 bootstrap 步骤（建表 / 绑定密钥 / 规则版本 / 初始管理员）
+   * 全是「先查后写」，必须整段串行，否则多实例冷启动会互相踩（见函数注释）。
+   * 可重入：嵌套调用复用外层锁，调用方不必关心自己是不是已经在锁里。
+   */
+  withInitLock,
   getPool,
   lineOfNumber,
 
@@ -1890,7 +1948,7 @@ module.exports = {
 
   // 配置
   getConfig,
-  setConfig,
+  insertConfigIfAbsent,
 
   // 规则版本（奖品四档 + 特殊数字，按场次锁定）
   saveRuleVersion,

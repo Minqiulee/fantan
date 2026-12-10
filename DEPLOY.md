@@ -99,6 +99,10 @@ fly secrets unset PG_HOST PG_USER PG_PASS PG_PORT PG_DB --app ft-faithful-darkne
 | pooler 用**自签证书链**，而 `pg` 8.23 起把 `sslmode=require` 当成 `verify-full`（严格校验证书链）→ 报 `self-signed certificate in certificate chain` | `db.js` 把 `sslmode` 从连接串里摘出来，自己算 `ssl: { rejectUnauthorized: false }` 传给 Pool / Client，不依赖 pg 的版本语义 |
 | **6543 是事务模式，不支持 LISTEN/NOTIFY**，跨实例通知会静默失效 | `pubsub` 长连接自动改走同一主机的会话模式 `5432`（`db.js` 的 `resolveListenConfig()`） |
 
+启动期的初始化锁（`db.js` 的 `withInitLock`）同理：会话级 advisory lock 必须在一条
+固定的后端会话上，事务模式 pooler 会在语句之间换后端，所以锁也走 `5432` 会话模式，
+并且不占应用连接池（`DB_POOL_MAX=1` 也能启动）。
+
 TLS 判定规则（`db.js` 的 `sslOption()`）：
 
 | 连接串写法 | 实际行为 |

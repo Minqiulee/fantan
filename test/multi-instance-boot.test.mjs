@@ -1,33 +1,38 @@
 /**
- * 多实例同时冷启动：建表不能互相踩。
+ * 多实例同时冷启动：整段 bootstrap 不能互相踩。
  *
- * 背景：`CREATE TABLE IF NOT EXISTS` 不是原子操作。多个实例同时启动时，
- * 它们先都查「表不存在」、再一起建，其中一个会在系统目录的唯一索引上撞车：
- *   duplicate key value violates unique constraint "pg_type_typname_nsp_index"
+ * 背景：`CREATE TABLE IF NOT EXISTS` 不是原子操作，所有「先查后写」的初始化也都不是。
+ * 多个实例同时启动时，它们先都查「表不存在 / 没有管理员 / 没有绑定密钥」、再一起写，
+ * 会落到三种事故上：
+ *   - 建表撞系统目录唯一索引：duplicate key ... "pg_type_typname_nsp_index"
+ *   - 建管理员撞主键：duplicate key ... "staff_account_pkey"
+ *   - 各实例各生成一份 bindSecret，互相签发的令牌全部失效（不报错，更难查）
  *
  * 这是实测复现过的问题，不是理论担心：4 个实例同时启动，5 轮里每轮都有 3 个起不来
  * （15/20 失败）。Fly 的 `auto_start_machines = true` 下冷启动并发是常态，
  * 等于每次扩容都在掷骰子，而且还带着「数据库初始化失败」这种最容易误判成
  * 「库挂了」的错误信息。
  *
- * 修复：initDb 全程持有会话级 advisory lock（见 db.js withInitLock）。
+ * 修复：整段 bootstrap 持有会话级 advisory lock（见 db.js withInitLock，走一条独立
+ * 的会话模式连接），同时绑定密钥与初始管理员在 SQL 层各自幂等。
  *
  * 本用例的意义在于「并发」二字：单个实例启动永远测不出来。
  * 所以必须在空库上同时拉起多个实例，而且要重复几轮 —— 这是概率型失败，
- * 跑一轮不足以说明问题。
+ * 跑一轮不足以说明问题。除了「都起来了」，还要断言没有建出第二个管理员、
+ * 没有第二份绑定密钥 —— 那两种事故是静默的，只看启动成功会漏掉。
  */
 import test, { before, after, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import path from 'node:path';
 
-import { resetSchema, freePort, databaseUrl, MEMBER_ENV, ADMIN_PASSWORD, PLAYER_PASSWORD } from './helpers.mjs';
+import { resetSchema, freePort, databaseUrl, MEMBER_ENV, ADMIN_PASSWORD, PLAYER_PASSWORD, withDb } from './helpers.mjs';
 
 const ROUNDS = 3;
 const INSTANCES = 4;
 
 /** 启动一个实例，等它就绪；返回 { ok, log }。不抛异常，把失败留给断言统计。 */
-async function bootOne(port, index) {
+async function bootOne(port, index, extraEnv = {}) {
   const child = spawn(process.execPath, ['server.js'], {
     cwd: path.resolve(import.meta.dirname, '..'),
     env: {
@@ -40,7 +45,8 @@ async function bootOne(port, index) {
       ARCHIVE_TZ_OFFSET_MIN: '480',
       BET_WINDOW_MS: '600000',
       INSTANCE_ID: 'boot-race-' + index,
-      ...MEMBER_ENV
+      ...MEMBER_ENV,
+      ...extraEnv
     },
     stdio: ['ignore', 'pipe', 'pipe']
   });
@@ -87,12 +93,45 @@ describe('多实例同时冷启动：建表互斥', () => {
         }
       });
 
+      // 并发冷启动的两种「静默」事故：每个实例都建了一个管理员，或各写了一份
+      // 绑定密钥（后者只有一列，但先启动实例内存里是另一份，令牌互相不认）。
+      const adminCount = await withDb(async (c) =>
+        (await c.query("SELECT count(*)::int AS n FROM staff_account WHERE role = 'admin'")).rows[0].n);
+      const secrets = await withDb(async (c) =>
+        (await c.query("SELECT value FROM app_config WHERE key = 'player_bind_secret'")).rows);
+
       for (const r of results) if (r.child) r.child.kill('SIGKILL');
       // 等端口释放，避免下一轮 freePort 拿到同一个
       await new Promise((r) => setTimeout(r, 400));
+
+      assert.equal(adminCount, 1, `第 ${round} 轮建出了 ${adminCount} 个管理员（应只有 1 个）`);
+      assert.equal(secrets.length, 1,
+        `第 ${round} 轮 app_config 里有 ${secrets.length} 份 player_bind_secret（应只有 1 份）`);
     }
 
     assert.deepEqual(failures, [],
-      '并发冷启动有实例起不来（initDb 的 advisory lock 没生效？）：\n  ' + failures.join('\n  '));
+      '并发冷启动有实例起不来（withInitLock 的 advisory lock 没生效？）：\n  ' + failures.join('\n  '));
+  });
+
+  it('DB_POOL_MAX=1：初始化锁不占应用连接池，仍能启动且复用同一份绑定密钥', async () => {
+    await resetSchema();
+
+    const first = await bootOne(await freePort(), 0, { DB_POOL_MAX: '1' });
+    if (first.child) first.child.kill('SIGKILL');
+    assert.equal(first.ok, true, 'DB_POOL_MAX=1 时启动失败（初始化锁占用了池里唯一的连接？）：\n' + first.log);
+
+    const secret = await withDb(async (c) =>
+      (await c.query("SELECT value FROM app_config WHERE key = 'player_bind_secret'")).rows[0].value);
+    assert.match(secret, /^[0-9a-f]{64}$/, '绑定密钥应是 32 字节 hex');
+
+    // 第二个实例必须原样复用，而不是重新生成（重新生成会让第一个实例的令牌全部失效）
+    await new Promise((r) => setTimeout(r, 400));
+    const second = await bootOne(await freePort(), 1, { DB_POOL_MAX: '1' });
+    if (second.child) second.child.kill('SIGKILL');
+    assert.equal(second.ok, true, '第二个实例启动失败：\n' + second.log);
+
+    const again = await withDb(async (c) =>
+      (await c.query("SELECT value FROM app_config WHERE key = 'player_bind_secret'")).rows[0].value);
+    assert.equal(again, secret, '重启不应重新生成绑定密钥');
   });
 });
