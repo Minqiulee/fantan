@@ -567,31 +567,7 @@ body {
   padding: 0 clamp(16px, 2.6vw, 46px);
   font-size: clamp(12px, 1.5vh, 17px); color: var(--muted);
 }
-.bar-l, .bar-r { display: flex; align-items: center; gap: clamp(8px, 1vw, 16px); min-width: 0; }
-.bar-l { flex: 1 1 auto; overflow: hidden; }
-.bar-r { flex: none; }
-.bar-sess {
-  font-family: var(--serif); font-weight: 700; letter-spacing: .12em;
-  color: #f2dcb2; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 34vw;
-}
-.bar-meta {
-  display: inline-flex; align-items: center; gap: .5em; letter-spacing: .1em;
-  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: 0 1 auto; min-width: 0;
-}
-.bar-meta .dot {
-  width: .5em; height: .5em; border-radius: 50%; background: var(--gold);
-  box-shadow: 0 0 .5em rgba(255, 200, 90, .85); animation: pulse 1.8s infinite;
-}
-.bar-meta.locked { color: var(--ok); }
-.bar-meta.locked .dot { background: var(--ok); box-shadow: 0 0 .5em rgba(90, 208, 127, .85); animation: none; }
-@keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: .30; } }
-
-.sess-sel {
-  font: inherit; color: var(--text); font-weight: 700;
-  background: rgba(0, 0, 0, .4); border: 1px solid var(--line); border-radius: 3px;
-  padding: 2px 6px; outline: none; cursor: pointer; max-width: 30vw;
-}
-.sess-sel option { background: #2a0a10; }
+.bar-r { display: flex; align-items: center; gap: clamp(8px, 1vw, 16px); min-width: 0; flex: none; }
 
 .conn { display: none; color: var(--bad); font-weight: 700; white-space: nowrap; }
 .conn.on { display: inline; }
@@ -665,7 +641,6 @@ html:fullscreen body, html:-webkit-full-screen body { overflow: hidden; }
   border-top: 1px solid rgba(216, 176, 112, .18);
   background: rgba(16, 4, 8, .72);
 }
-.board.is-grid .bar-sess { max-width: 38vw; }
 .board.is-grid .clock { display: none; }
 
 /* ---------- 本局獎品：蓋在盤面上的織錦幕 ----------

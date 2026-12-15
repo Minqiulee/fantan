@@ -105,7 +105,6 @@
   document.documentElement.addEventListener('locale-change', function () {
     applyStaticI18n();
     refreshSeatTags();
-    renderSessions();
     if (lastPayload) applyState(lastPayload, true);
     else setEmpty(stageEmptyOn(), null);
     // 空席不在 cards 里，applyState 的强制重绘扫不到它们，牌面那两行得自己补一遍
@@ -165,30 +164,11 @@
     return '';
   }
 
-  function renderSessions() {
-    var open = sessions.filter(isOpenSession);
-    var sel = $('sessSel');
-    sel.classList.toggle('hidden', open.length < 2);
-    sel.innerHTML = '';
-    open.forEach(function (s) {
-      var o = document.createElement('option');
-      o.value = s.id;
-      o.textContent = s.name + ' · ' + t('bs_round', { n: s.round });
-      if (s.id === sid) o.selected = true;
-      sel.appendChild(o);
-    });
-  }
-
-  $('sessSel').addEventListener('change', function () {
-    var next = this.value;
-    if (next && next !== sid) switchTo(next);
-  });
-
   function refreshSessions() {
     return fetch('/api/sessions', { cache: 'no-store' })
       .then(function (r) { return r.json(); })
       .then(function (d) {
-        if (d && d.ok && d.sessions) { sessions = d.sessions; renderSessions(); return sessions; }
+        if (d && d.ok && d.sessions) { sessions = d.sessions; return sessions; }
         return [];
       })
       .catch(function () { return []; });
@@ -200,15 +180,12 @@
     sid = next;
     save(SID_KEY, sid);
     resetBoard();
-    renderSessions();
     startStream();
     poll();
   }
 
   function showNoSession() {
     closeStream();
-    $('sessName').textContent = '—';
-    $('sessMeta').textContent = '';
     resetBoard();
     ensureSeats(DEFAULT_SEAT_NOS);   // 没有场次也保留默认桌面：席位不收起，只是全空盘
     setEmpty(true, 'bs_noSession');
@@ -227,19 +204,6 @@
 
   /* ---------- 渲染：页脚状态 + 本场结果 ---------- */
   function renderBar(d) {
-    var s = d.session || {};
-    $('sessName').textContent = s.name || '—';
-
-    var meta = $('sessMeta');
-    meta.innerHTML = '';
-    meta.className = 'bar-meta' + (d.locked ? ' locked' : '');
-    var dot = document.createElement('i');
-    dot.className = 'dot';
-    var txt = document.createElement('span');
-    txt.textContent = t(d.locked ? 'bs_locked' : 'bs_live') + ' · ' + t('bs_round', { n: d.round });
-    meta.appendChild(dot);
-    meta.appendChild(txt);
-
     if (d.locked && d.number != null) {
       drawBox.classList.remove('idle');
       drawNum.textContent = d.number;
@@ -942,7 +906,6 @@
     if (d.session && d.session.id && d.session.id !== sid) {
       sid = d.session.id;
       save(SID_KEY, sid);
-      renderSessions();
     }
 
     if (d.version != null) {
@@ -1068,8 +1031,6 @@
     closeStream();
     resetBoard();
     ensureSeats(DEFAULT_SEAT_NOS);
-    $('sessName').textContent = '—';
-    $('sessMeta').textContent = '';
     setEmpty(true, 'bs_noSession');
     refreshSessions().then(function () {
       var next = pickSession('');
