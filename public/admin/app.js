@@ -45,6 +45,7 @@
     document.title = t('brand') + ' · ' + t('adminTag');
     updateLangButton();
     if (fsHandle) fsHandle.update();
+    if (archiveLoaded) renderArchiveSessions();
   }
 
   $('langBtn').addEventListener('click', function () {
@@ -289,6 +290,9 @@
   /* ① 当日对账：归档口径只读聚合 + CSV 导出，与当前场次无关 */
   var archiveDate = '';
   var archiveLoaded = false;
+  var archiveSessionItems = [];   // 当前日期可选场次 [{sessionId, sessionName, sessionSeq}]
+  var archiveSelected = {};       // 导出筛选：选中的场次 id
+  var archiveListKey = '';        // 场次列表指纹：日期/列表变化时重置为默认全选
 
   /** 四个二级视图共用一个切换函数：把入口区与各视图的显隐收在一处，避免互相打架 */
   var VIEWS = { archive: 'archiveView', account: 'accountView', audit: 'auditView', prize: 'prizeView' };
@@ -308,6 +312,40 @@
     if (on) { try { window.scrollTo(0, 0); } catch (e) { /* 忽略 */ } }
   }
 
+  /** 渲染「场次号」多选列表：每个选项带场次序号 + 名称，勾选状态即导出筛选条件 */
+  function renderArchiveSessions() {
+    var box = $('archiveSessionList');
+    if (!box) return;
+    if (!archiveSessionItems.length) {
+      box.innerHTML = '<div class="arch-session-empty">' + esc(t('archiveNoSessions')) + '</div>';
+      return;
+    }
+    box.innerHTML = archiveSessionItems.map(function (s) {
+      var checked = !!archiveSelected[s.sessionId];
+      var label = t('archiveSessionOption', {
+        seq: s.sessionSeq != null ? s.sessionSeq : '',
+        name: s.sessionName || s.sessionId
+      });
+      return '<label class="arch-session-item">' +
+        '<input type="checkbox" value="' + esc(s.sessionId) + '"' + (checked ? ' checked' : '') + '>' +
+        '<span>' + esc(label) + '</span></label>';
+    }).join('');
+  }
+
+  function selectedArchiveSids() {
+    return archiveSessionItems
+      .filter(function (s) { return !!archiveSelected[s.sessionId]; })
+      .map(function (s) { return s.sessionId; });
+  }
+
+  function setAllArchiveSessions(on) {
+    archiveSessionItems.forEach(function (s) {
+      if (on) archiveSelected[s.sessionId] = true;
+      else delete archiveSelected[s.sessionId];
+    });
+    renderArchiveSessions();
+  }
+
   function refreshArchive() {
     if (!token) return;
     var q = '/api/archive/summary?token=' + encodeURIComponent(token) +
@@ -325,15 +363,35 @@
         var inp = $('archiveDate');
         // 未指定日期时把服务端口径的「今天」回填，避免空白日期造成误解
         if (!archiveDate && d.date && /^\d{4}-\d{2}-\d{2}$/.test(d.date)) inp.value = d.date;
+
+        var list = Array.isArray(d.bySession) ? d.bySession : [];
+        var key = (d.date || archiveDate || '') + '|' + list.map(function (x) {
+          return x.sessionId + ':' + x.sessionSeq + ':' + (x.sessionName || '');
+        }).join(',');
+        if (key !== archiveListKey) {
+          archiveListKey = key;
+          archiveSessionItems = list;
+          archiveSelected = {};
+          // 默认全选：不筛选即导出当日全部；用户取消勾选后按所选场次筛选
+          list.forEach(function (x) { archiveSelected[x.sessionId] = true; });
+          renderArchiveSessions();
+        }
       })
       .catch(function () {});
   }
 
   function exportArchive(level) {
     if (!token) return;
+    var sids = selectedArchiveSids();
+    if (archiveSessionItems.length && !sids.length) {
+      toast(t('archivePickSession'), 'err');
+      return;
+    }
     var q = '/api/archive/export.csv?level=' + encodeURIComponent(level) +
       '&token=' + encodeURIComponent(token) +
       (archiveDate ? '&date=' + encodeURIComponent(archiveDate) : '');
+    // 多选场次：重复 sid 参数，服务端按同一份列表筛选并写入文件名
+    sids.forEach(function (sid) { q += '&sid=' + encodeURIComponent(sid); });
     var a = document.createElement('a');
     a.href = q;
     a.download = '';
@@ -350,6 +408,14 @@
     archiveDate = this.value || '';
     refreshArchive();
   });
+  $('archiveSessionList').addEventListener('change', function (e) {
+    var cb = e.target;
+    if (!cb || cb.type !== 'checkbox') return;
+    if (cb.checked) archiveSelected[cb.value] = true;
+    else delete archiveSelected[cb.value];
+  });
+  $('archiveSessAll').addEventListener('click', function () { setAllArchiveSessions(true); });
+  $('archiveSessNone').addEventListener('click', function () { setAllArchiveSessions(false); });
   Array.prototype.forEach.call(document.querySelectorAll('#archiveView .arch-actions button'), function (b) {
     b.addEventListener('click', function () { exportArchive(b.getAttribute('data-level')); });
   });

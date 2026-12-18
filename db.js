@@ -1851,41 +1851,49 @@ async function archiveSummary(from, to) {
   };
 }
 
-/** 轮次级明细：一轮一行（含 0 人轮次）。用于核对「当天到底开了几轮」。 */
-async function archiveRoundRows(from, to, sessionId) {
-  const p = getPool();
-  const params = [from, to];
-  let sql = `
-    SELECT session_id, session_name, session_seq, round, number, odd_even,
-           locked_at, archived_at, player_count, submitted_count, locked_by, rule_version
-      FROM round_archive
-     WHERE locked_at >= $1 AND locked_at < $2`;
-  if (sessionId) { params.push(sessionId); sql += ` AND session_id = $${params.length}`; }
-  sql += ' ORDER BY locked_at ASC, session_id ASC, round ASC';
-  const res = await p.query(sql, params);
-  return res.rows;
-}
-
 /**
  * 逐人逐轮明细：一人一轮一行，跨场次全部返回。
  * 排序按「会员号 → 锁定时间」：同一玩家的跨场记录连续排列，方便逐人核对；
  * 但**不做任何合并或汇总**——每行就是一次猜测及其与实际开奖结果的匹配情况。
+ * sessionIds 为空数组/undefined 表示不按场次筛选；传数组时按 session_id ANY 过滤（多选）。
+ * 一并 JOIN 该轮绑定的规则版本（奖品四档 + 特殊数字），供导出计算奖品与特殊数字命中。
  */
-async function archiveEntryRows(from, to, sessionId) {
+async function archiveEntryRows(from, to, sessionIds) {
   const p = getPool();
   const params = [from, to];
   let sql = `
     SELECT a.session_id, a.session_name, a.session_seq, a.round, a.number AS drawn_number,
            a.odd_even AS drawn_odd_even, a.locked_at, a.archived_at, a.locked_by, a.rule_version,
+           rv.prizes AS rule_prizes, rv.bonus AS rule_bonus,
            e.member_id, e.member_enc, e.odd_even, e.number, e.submitted, e.odd_even_hit, e.number_hit,
            e.registered_at, e.submitted_at
       FROM round_archive a
       JOIN round_archive_entry e ON e.archive_id = a.archive_id
+      LEFT JOIN rule_version rv ON rv.version = a.rule_version
      WHERE a.locked_at >= $1 AND a.locked_at < $2`;
-  if (sessionId) { params.push(sessionId); sql += ` AND a.session_id = $${params.length}`; }
+  const sids = Array.isArray(sessionIds)
+    ? sessionIds
+    : (sessionIds ? [sessionIds] : []);
+  if (sids.length) {
+    params.push(sids);
+    sql += ` AND a.session_id = ANY($${params.length}::text[])`;
+  }
   sql += ' ORDER BY e.member_id ASC, a.locked_at ASC, a.session_id ASC, a.round ASC, e.registered_at ASC';
   const res = await p.query(sql, params);
   return res.rows;
+}
+
+/** 导出文件名用：按场次 id 取显示序号。查不到的历史场次由调用方用 id 兜底。 */
+async function sessionSeqsByIds(sessionIds) {
+  const ids = Array.isArray(sessionIds) ? sessionIds : [];
+  if (!ids.length) return {};
+  const r = await getPool().query(
+    'SELECT session_id, seq FROM game_session WHERE session_id = ANY($1::text[])',
+    [ids]
+  );
+  const out = {};
+  for (const row of r.rows) out[row.session_id] = Number(row.seq);
+  return out;
 }
 
 module.exports = {
@@ -1959,6 +1967,6 @@ module.exports = {
   // 归档读取
   archiveExists,
   archiveSummary,
-  archiveRoundRows,
-  archiveEntryRows
+  archiveEntryRows,
+  sessionSeqsByIds
 };

@@ -21,8 +21,8 @@ import crypto from 'node:crypto';
 
 import {
   resetSchema, startServer, makeClient, withDb, databaseUrl,
-  login, unlock, scan, predict, exportCsv, summary,
-  memberRef, memberMaskedId, MEMBER_ENV
+  login, unlock, scan, predict, exportCsv, summary, toTable,
+  memberRef, memberMaskedId, openMember, MEMBER_ENV
 } from './helpers.mjs';
 
 const { createCodec, KeyConfigError } = await import('../lib/member-id.js');
@@ -249,11 +249,16 @@ describe('会员号加密：落库与出网', () => {
     for (const plain of [A, B, C]) assert.ok(!raw.includes(plain), '库里出现明文：' + plain);
   });
 
-  it('CSV 导出：会员号列是 ref，不含原文', async () => {
+  it('CSV 导出：只输出会员号密文，不含原文', async () => {
     const csv = await exportCsv(api, token, { level: 'detail' });
     assert.equal(csv.status, 200);
     for (const plain of [A, B, C]) assert.ok(!csv.text.includes(plain), 'CSV 出现明文：' + plain);
-    assert.ok(csv.text.includes(memberRef(A)), 'CSV 输出盲索引令牌');
+    const recs = toTable(csv.text).records;
+    assert.ok(recs.length >= 3, '应有明细行');
+    for (const r of recs) {
+      assert.match(r['会员号密文'], /^mid:v\d+:/, 'CSV 必须带密文');
+      assert.ok([A, B, C].includes(openMember(r['会员号密文'])), '密文必须能解回测试会员号');
+    }
   });
 
   it('身份档案跨轮次连续（reset 之后重新扫码仍是老玩家）', async () => {

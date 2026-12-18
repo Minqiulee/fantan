@@ -152,9 +152,18 @@
           <div class="st"><div class="n" id="arRounds">0</div><div class="t" data-i18n="archiveRounds">已归档轮次</div></div>
           <div class="st"><div class="n" id="arMembers">0</div><div class="t" data-i18n="archiveMembers">参与人数(去重)</div></div>
         </div>
+        <div class="arch-filter">
+          <div class="arch-filter-head">
+            <span data-i18n="archiveSessionFilter">按场次筛选（可多选）</span>
+            <span class="arch-filter-tools">
+              <button type="button" class="mini-btn" id="archiveSessAll" data-i18n="archiveSelectAll">全选</button>
+              <button type="button" class="mini-btn" id="archiveSessNone" data-i18n="archiveSelectNone">清空</button>
+            </span>
+          </div>
+          <div class="arch-session-list" id="archiveSessionList"></div>
+        </div>
         <div class="arch-actions">
           <button type="button" data-level="detail" data-i18n="exportDetail">竞猜明细 CSV</button>
-          <button type="button" data-level="round" data-i18n="exportRound">轮次核对 CSV</button>
         </div>
         <div class="arch-hint" data-i18n="archiveTip">按锁定时间统计 · 归档只增不改 · 不含积分</div>
       </div>

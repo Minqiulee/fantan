@@ -1959,26 +1959,55 @@ function buildCsv(header, rows) {
 }
 
 /* 列头常量：**顺序即契约**，下游脚本按位置/列名解析，改动等于破坏对账。
- * 需要新字段时只追加到末尾，不要插在中间、不要改名。
- * 两套列头都不含积分/总分字段——系统只记录每次猜测与实际开奖是否匹配。
- * 「锁定人」是该轮开奖的操作账号（与操作日志同源，空 = 无记录）。
- * 「会员号」列的**内容已变**：现在输出盲索引令牌 m_xxxx（不可逆、跨场次稳定），
- *   不再是二维码原文。列名保持不变（改名会打断按列名解析的下游），语义见 docs/member-id-encryption.md。
- * 「规则版本」是该轮所用规则（奖品四档 + 特殊数字）的版本号：
- *   取自场次开场时锁定的那一版，空 = 版本化之前的历史行（当时没有版本概念）。
- * 末列「会员号密文」是 member_enc 原文（`mid:v<n>:…`），供授权复原时喂给
- *   scripts/member-decrypt.mjs。**追加在末尾，不改动前面任何列的位置**：
- *   ref 仍是唯一的关联键（密文每次加密结果不同，跨行不可比），密文只做一次性解密。
- *   导出文件因此含可反解数据，按敏感文件管控（见 docs/member-id-encryption.md §9）。 */
+ * 对账导出不包含场次号/场次ID/场次名称等场次维度列（场次只用于导出筛选与文件名）。
+ * 「会员号密文」是 member_enc 原文（`mid:v<n>:…`），供授权复原时喂给
+ *   scripts/member-decrypt.mjs；密文每次加密结果不同，不能当关联键。
+ * 「特殊数字命中」「奖品」「特殊数字奖品」按该轮绑定的规则版本（rule_version）计算：
+ *   无规则版本/未配置对应文案/未提交时置空，绝不编造默认文案。
+ * 列头不含积分/总分字段——系统只记录每次猜测与实际开奖是否匹配。 */
 const CSV_DETAIL_HEADER = [
-  '场次ID', '场次名称', '场次序号', '轮次号', '开奖数字', '开奖单双',
-  '锁定时间', '归档时间', '会员号', '预测单双', '预测数字', '是否提交',
-  '单双命中', '数字命中', '登记时间', '提交时间', '锁定人', '规则版本', '会员号密文'
+  '轮次号', '开奖数字', '开奖单双', '锁定时间', '会员号密文',
+  '预测单双', '预测数字', '单双命中', '数字命中', '特殊数字命中',
+  '登记时间', '提交时间', '奖品', '特殊数字奖品'
 ];
-const CSV_ROUND_HEADER = [
-  '场次ID', '场次名称', '场次序号', '轮次号', '开奖数字', '开奖单双',
-  '锁定时间', '归档时间', '扫码人数', '提交人数', '锁定人', '规则版本'
-];
+
+/** 取规则文案（三语对象 / 历史单语字符串）在当前导出语言（简 → 繁 → 英）下的值。 */
+function localizedPrizeText(field) {
+  if (field == null) return '';
+  if (typeof field === 'string') return field.trim();
+  if (typeof field !== 'object') return '';
+  for (const loc of PRIZE_LOCALES) {
+    const v = field[loc];
+    if (v != null && String(v).trim()) return String(v).trim();
+  }
+  return '';
+}
+
+/** 解析导出场次筛选：兼容 ?sid=a&sid=b、?sid=a,b 与 ?sids=a,b（去重、去空白、保序）。 */
+function parseSidFilter(url) {
+  const out = [];
+  for (const key of ['sid', 'sids']) {
+    for (const raw of url.searchParams.getAll(key)) {
+      for (const part of String(raw).split(',')) {
+        const sid = part.trim();
+        if (sid && !out.includes(sid)) out.push(sid);
+      }
+    }
+  }
+  return out;
+}
+
+/** 把所选场次转成文件名片段：带场次序号与场次 id，多选时全部列出（安全字符才保留）。 */
+function archiveSidFileTag(sids, seqMap) {
+  const parts = [];
+  for (const sid of sids) {
+    const seq = seqMap && seqMap[sid] != null ? 's' + Number(seqMap[sid]) + '-' : '';
+    const safeId = String(sid).replace(/[^0-9A-Za-z_-]+/g, '_').replace(/^_|_$/g, '');
+    const token = (seq + (safeId || 'session')).replace(/[^0-9A-Za-z_-]+/g, '_').replace(/^_|_$/g, '');
+    if (token) parts.push(token);
+  }
+  return parts.join('_');
+}
 const CSV_AUDIT_HEADER = [
   '时间', '账号', '角色', '操作', '场次ID', '对象', '明细', 'IP'
 ];
@@ -3092,11 +3121,11 @@ async function handleApi(req, res, url) {
     });
   }
 
-  /* 对账导出（CSV，列头顺序固定，见 CSV_*_HEADER）。只导出「谁猜了什么、实际开了什么、匹配与否」，
+  /* 对账导出（CSV，列头顺序固定，见 CSV_DETAIL_HEADER）。只导出「谁猜了什么、实际开了什么、匹配与否」，
    * 不计算积分、不做跨场汇总——同一会员号在不同场次的记录就是一列行，逐行核对。
-   *   ?level=detail（默认）一人一轮一行，跨场次全量 —— 逐人核对猜测与实际结果
-   *   ?level=round   一轮一行（含 0 人轮次）—— 核对当天开了几轮
-   * 可选 ?sid= 只导某一场，?date= / ?from=&to= 指定区间（默认今天）。 */
+   *   ?level=detail（默认且唯一口径）一人一轮一行，跨场次全量 —— 逐人核对猜测与实际结果
+   * 可选场次筛选（多选）：?sid=a&sid=b / ?sid=a,b / ?sids=a,b，CSV 正文不含场次号；
+   * 所选场次号仅用于筛选与文件名。?date= / ?from=&to= 指定区间（默认今天）。 */
   if (req.method === 'GET' && url.pathname === '/api/archive/export.csv') {
     const admin = await requireAdmin(url.searchParams.get('token') || '');
     if (!admin) return json(res, 401, { ok: false, code: 'unauthorized' });
@@ -3104,58 +3133,81 @@ async function handleApi(req, res, url) {
     if (!range) return json(res, 400, { ok: false, code: 'bad_date_range' });
 
     const level = String(url.searchParams.get('level') || 'detail').toLowerCase();
-    if (!['detail', 'round'].includes(level)) {
-      return json(res, 400, { ok: false, code: 'bad_level', levels: ['detail', 'round'] });
+    if (level !== 'detail') {
+      return json(res, 400, { ok: false, code: 'bad_level', levels: ['detail'] });
     }
-    const sidFilter = String(url.searchParams.get('sid') || '');
+    const sidFilter = parseSidFilter(url);
 
-    let header;
-    let rows;
-    if (level === 'round') {
-      header = CSV_ROUND_HEADER;
-      const data = await db.archiveRoundRows(range.from, range.to, sidFilter);
-      rows = data.map((r) => [
-        r.session_id, r.session_name, Number(r.session_seq), Number(r.round),
-        Number(r.number), r.odd_even,
-        fmtArchiveTime(r.locked_at), fmtArchiveTime(r.archived_at),
-        Number(r.player_count), Number(r.submitted_count),
-        r.locked_by || '',
-        r.rule_version == null ? '' : Number(r.rule_version)
-      ]);
-    } else {
-      header = CSV_DETAIL_HEADER;
-      const data = await db.archiveEntryRows(range.from, range.to, sidFilter);
-      rows = data.map((r) => [
-        r.session_id, r.session_name, Number(r.session_seq), Number(r.round),
-        Number(r.drawn_number), r.drawn_odd_even,
-        fmtArchiveTime(r.locked_at), fmtArchiveTime(r.archived_at),
-        r.member_id,
+    const header = CSV_DETAIL_HEADER;
+    const data = await db.archiveEntryRows(range.from, range.to, sidFilter);
+    const rows = data.map((r) => {
+      const submitted = !!r.submitted;
+      const oeHit = submitted && !!r.odd_even_hit;
+      const numHit = submitted && !!r.number_hit;
+      // 规则版本为空（版本化之前的历史行）或版本记录缺失：奖品/特殊数字相关列一律置空
+      const hasRule = r.rule_version != null && r.rule_prizes != null && r.rule_bonus != null;
+      const rule = hasRule
+        ? {
+          prizes: normalizePrizeConfig(r.rule_prizes),
+          bonus: normalizeBonusConfig(r.rule_bonus)
+        }
+        : null;
+
+      let prize = '';
+      if (rule && submitted) {
+        const tier = numHit ? (oeHit ? 'both' : 'number') : (oeHit ? 'oddeven' : 'miss');
+        prize = localizedPrizeText(rule.prizes[tier] && rule.prizes[tier].title);
+      }
+
+      let specialHit = '';
+      if (rule && rule.bonus.number != null) {
+        specialHit = Number(r.drawn_number) === Number(rule.bonus.number) ? '命中' : '未中';
+      }
+
+      let specialPrize = '';
+      if (rule && submitted && specialHit === '命中') {
+        specialPrize = localizedPrizeText(rule.bonus.title);
+      }
+
+      return [
+        Number(r.round),
+        Number(r.drawn_number),
+        r.drawn_odd_even,
+        fmtArchiveTime(r.locked_at),
+        // member_enc 为 NULL 只会出现在加密改造之前的历史归档行（不回填），如实留空
+        r.member_enc || '',
         r.odd_even == null ? '' : r.odd_even,
         r.number == null ? '' : Number(r.number),
-        r.submitted ? '是' : '否',
         // 部分提交：没选的那一项既不是「未提交」也不是「未中」，如实写「未选」
-        r.submitted ? (r.odd_even == null ? '未选' : (r.odd_even_hit ? '命中' : '未中')) : '未提交',
-        r.submitted ? (r.number == null ? '未选' : (r.number_hit ? '命中' : '未中')) : '未提交',
+        submitted ? (r.odd_even == null ? '未选' : (oeHit ? '命中' : '未中')) : '未提交',
+        submitted ? (r.number == null ? '未选' : (numHit ? '命中' : '未中')) : '未提交',
+        specialHit,
         fmtArchiveTime(r.registered_at),
         fmtArchiveTime(r.submitted_at),
-        r.locked_by || '',
-        r.rule_version == null ? '' : Number(r.rule_version),
-        // member_enc 为 NULL 只会出现在加密改造之前的历史归档行（不回填），如实留空
-        r.member_enc || ''
-      ]);
-    }
+        prize,
+        specialPrize
+      ];
+    });
 
     // 导出是一次「把营业额数据带走」的动作，必须留痕：谁、什么时候、导了什么口径、多少行
     await audit(req, admin, 'export_archive', {
-      sid: sidFilter,
+      sid: sidFilter.join(','),
       target: level,
-      detail: { level, date: range.label, from: range.from, to: range.to, rows: rows.length }
+      detail: {
+        level, date: range.label, from: range.from, to: range.to,
+        sids: sidFilter, rows: rows.length
+      }
     });
 
     const csv = buildCsv(header, rows);
     // 文件名只保留安全字符；日期里的 '-' 保留，区间里的 '~' 变 '_'
     const tag = range.label.replace(/[^0-9A-Za-z-]+/g, '_').replace(/^_|_$/g, '');
-    const filename = 'archive-' + level + '-' + (tag || 'range') + '.csv';
+    const seqMap = sidFilter.length ? await db.sessionSeqsByIds(sidFilter) : {};
+    const sidTag = sidFilter.length ? archiveSidFileTag(sidFilter, seqMap) : '';
+    const filename = 'archive-' + level + '-'
+      + (tag || 'range')
+      + (sidTag ? '-' + sidTag : '')
+      + '.csv';
     res.writeHead(200, {
       'Content-Type': 'text/csv; charset=utf-8',
       'Content-Disposition': 'attachment; filename="' + filename + '"',

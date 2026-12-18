@@ -14,7 +14,7 @@ import assert from 'node:assert/strict';
 
 import {
   resetSchema, startServer, makeClient, withDb, freePort,
-  login, unlock, scan, predict, confirm, resetRound, summary, exportCsv, toTable
+  login, unlock, scan, predict, confirm, resetRound, summary
 } from './helpers.mjs';
 
 const PAUSE_TABLE = 'round_archive_sim_outage';
@@ -144,9 +144,5 @@ describe('归档故障与恢复', () => {
     assert.equal(sync.body.ok, true);
     const s2 = await summary(api, token);
     assert.equal(s2.body.rounds, 2, '回填后再补也不能重复');
-
-    const rounds = toTable((await exportCsv(api, token, { level: 'round' })).text);
-    assert.equal(rounds.rows.length, 2);
-    assert.deepEqual(rounds.records.map((x) => x['轮次号']).sort(), ['1', '2']);
   });
 });

@@ -15,7 +15,7 @@ import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   startServer, makeClient, login, unlock, scan, predict, confirm, resetRound,
-  exportCsv, toTable, withDb, resetSchema, memberRef, PLAYER_PASSWORD
+  exportCsv, toTable, rowOf, withDb, resetSchema, memberRef, PLAYER_PASSWORD
 } from './helpers.mjs';
 
 let server;
@@ -197,7 +197,9 @@ test('新开一轮重绑最新规则：同一场次跨轮版本可辨，进行�
   // 当前场次（main）首轮锁的是 v1（空库启动时建的场次）；此时库里已经有后续若干版。
   const sc = await scan(api, sid, ut, 'RULE-A');
   assert.equal(sc.body.ok, true, '登记失败：' + JSON.stringify(sc.body));
-  await predict(api, sid, ut, sc.body.pid || 'RULE-A', '单', 5);
+  // predict 入参是会员号原文（helper 内部折算 ref）；传 scan 回来的 ref 会二次哈希导致提交落空
+  const p1 = await predict(api, sid, ut, 'RULE-A', '单', 5);
+  assert.equal(p1.body.ok, true, '提交失败：' + JSON.stringify(p1.body));
 
   // 第一轮仍按 v1 判定：v1 的特殊数字是 4，开 5 不该触发
   const c1 = await confirm(api, adminToken, sid, 5);
@@ -231,28 +233,20 @@ test('新开一轮重绑最新规则：同一场次跨轮版本可辨，进行�
   const utNew = (await unlock(api, sidNew, PLAYER_PASSWORD)).body.ut;
   const scNew = await scan(api, sidNew, utNew, 'RULE-B');
   assert.equal(scNew.body.ok, true, '登记失败：' + JSON.stringify(scNew.body));
-  await predict(api, sidNew, utNew, scNew.body.pid || 'RULE-B', '双', 2);
+  const p2 = await predict(api, sidNew, utNew, 'RULE-B', '双', 2);
+  assert.equal(p2.body.ok, true, '提交失败：' + JSON.stringify(p2.body));
   const c3 = await confirm(api, adminToken, sidNew, 2);
   assert.equal(c3.status, 200, '锁定失败：' + JSON.stringify(c3.body));
 
-  // 轮次口径：每轮一行，规则版本逐行可辨 —— main 的两轮应是 v1 与 newVersion（不同）
-  const roundTable = toTable((await exportCsv(api, adminToken, { level: 'round' })).text);
-  const bySession = new Map();
-  for (const r of roundTable.records) {
-    if (!bySession.has(r['场次ID'])) bySession.set(r['场次ID'], []);
-    bySession.get(r['场次ID']).push(r['规则版本']);
-  }
-  assert.deepEqual(bySession.get(sid), ['1', String(newVersion)], 'main 首轮用 v1，新一轮用最新版');
-  assert.deepEqual(bySession.get(sidNew), [String(latest.body.ruleVersion)], '新场次用它自己锁定的版本');
-
-  // 明细口径同一列也要有值，且与轮次一致
+  // 明细导出的奖品列按各自轮次绑定的版本计算（v1 与最新版的奖品文案不同）
   const detailTable = toTable((await exportCsv(api, adminToken, { level: 'detail' })).text);
-  const aRow = detailTable.records.find((r) => r['会员号'] === memberRef('RULE-A'));
+  const aRow = rowOf(detailTable, memberRef('RULE-A'));
   assert.ok(aRow, '找不到 RULE-A 的明细行');
-  assert.equal(aRow['规则版本'], '1');
-  const bRow = detailTable.records.find((r) => r['会员号'] === memberRef('RULE-B'));
+  assert.equal(aRow['奖品'], '旧 · 都中', 'RULE-A 按 v1 的奖品文案');
+  assert.equal(aRow['特殊数字命中'], '未中');
+  const bRow = rowOf(detailTable, memberRef('RULE-B'));
   assert.ok(bRow, '找不到 RULE-B 的明细行');
-  assert.equal(bRow['规则版本'], String(latest.body.ruleVersion));
+  assert.equal(bRow['奖品'], '再改一次', 'RULE-B 按最新版奖品文案');
 
   // 归档行也落了版本（对账 CSV 只是它的一种展示，库里同样可查）
   const archived = await withDb(async (c) => {
@@ -270,6 +264,12 @@ test('新开一轮重绑最新规则：同一场次跨轮版本可辨，进行�
     mainRows.map((x) => x.rule_version),
     [1, newVersion],
     'main 两轮归档的版本应分别是 v1 与最新版'
+  );
+  const newRows = archived.filter((x) => x.session_id === sidNew);
+  assert.deepEqual(
+    newRows.map((x) => x.rule_version),
+    [latest.body.ruleVersion],
+    '新场次用它自己锁定的版本'
   );
 
   // round 表本身也有 rule_version 列，且 reset 后已重绑为最新版（当前轮的权威来源）

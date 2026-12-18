@@ -463,9 +463,21 @@ export function toTable(text) {
   };
 }
 
+/**
+ * 按会员号（ref 或旧导出的「会员号」列）筛出明细行。
+ * 新 CSV 不再输出 ref 列，改用「会员号密文」解密后反算 ref 对齐，保证测试仍在验证真实解密路径。
+ */
+export function rowsOf(table, memberId) {
+  return table.records.filter((r) => {
+    if (r['会员号'] === memberId) return true;
+    if (!r['会员号密文']) return false;
+    try { return memberRef(openMember(r['会员号密文'])) === memberId; } catch { return false; }
+  });
+}
+
 /** 按会员号取一行，找不到直接报错（避免断言在 undefined 上静默通过）。 */
 export function rowOf(table, memberId) {
-  const found = table.records.find((r) => r['会员号'] === memberId);
+  const found = rowsOf(table, memberId)[0];
   if (!found) throw new Error('CSV 中找不到会员号 ' + memberId + '；实际：' + JSON.stringify(table.records));
   return found;
 }
