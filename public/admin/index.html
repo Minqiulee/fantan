@@ -137,6 +137,15 @@
         <span class="e-title" data-i18n="prizeTitle">奖品设置</span>
         <span class="e-desc" data-i18n="adminPrizeDesc"></span>
       </button>
+      <button class="entry" type="button" id="entryMemberPwd">
+        <span class="e-ico">
+          <svg viewBox="0 0 24 24" fill="none" stroke="#4f8cff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/><path d="M12 15v2"/>
+          </svg>
+        </span>
+        <span class="e-title" data-i18n="memberPwdTitle">会员号加密密码</span>
+        <span class="e-desc" data-i18n="memberPwdDesc"></span>
+      </button>
     </div>
 
     <!-- 当日对账（归档口径，不含积分） -->
@@ -166,6 +175,33 @@
           <button type="button" data-level="detail" data-i18n="exportDetail">竞猜明细 CSV</button>
         </div>
         <div class="arch-hint" data-i18n="archiveTip">按锁定时间统计 · 归档只增不改 · 不含积分</div>
+      </div>
+    </div>
+
+    <!-- 会员号加密密码（仅本机浏览器；密码与派生密钥不上送、不落服务器） -->
+    <div id="memberPwdView" class="hidden">
+      <button class="back-link" type="button" id="memberPwdBack">← <span data-i18n="adminBack">返回</span></button>
+      <div class="card">
+        <h2 class="row-head">
+          <span data-i18n="memberPwdTitle">会员号加密密码</span>
+          <span class="row-head-meta" id="memberPwdStatus"></span>
+        </h2>
+        <div class="arch-hint" data-i18n="memberPwdHint"></div>
+        <div class="form-row hidden" id="mpOldRow" style="margin-top:14px">
+          <label for="mpOldPwd" data-i18n="memberPwdOldLabel">当前密码</label>
+          <input type="password" id="mpOldPwd" maxlength="128" autocomplete="current-password"
+                 data-i18n-placeholder="memberPwdOldPlaceholder" aria-label="当前会员号加密密码">
+        </div>
+        <div class="form-row" style="margin-top:14px">
+          <label for="mpPwd" data-i18n="memberPwdLabel">会员号加密密码</label>
+          <input type="password" id="mpPwd" maxlength="128" autocomplete="new-password"
+                 data-i18n-placeholder="memberPwdPlaceholder" aria-label="会员号加密密码">
+        </div>
+        <div class="err" id="mpErr"></div>
+        <div class="arch-actions">
+          <button type="button" id="mpSave" data-i18n="memberPwdSave">设置密码</button>
+        </div>
+        <div class="arch-hint" data-i18n="memberPwdWarn"></div>
       </div>
     </div>
 
@@ -494,6 +530,7 @@
     <div class="m-title" id="modalTitle"></div>
     <div class="m-body" id="modalBody"></div>
     <input type="text" id="modalInput" class="m-input hidden" maxlength="24" autocomplete="off">
+    <div class="m-err" id="modalErr"></div>
     <div class="m-actions">
       <button class="m-btn-cancel" id="modalCancel"></button>
       <button class="m-btn-ok" id="modalOk"></button>
@@ -501,6 +538,7 @@
   </div>
 </div>
 
+<script src="/shared/member-vault-crypto.js"></script>
 <script src="/admin/app.js"></script>
 </body>
 </html>

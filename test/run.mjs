@@ -22,6 +22,7 @@ const CONTAINER = 'oddeven-test-pg';
 const ALL_FILES = [
   'test/store-cache.test.mjs',
   'test/member-crypto.test.mjs',
+  'test/member-password-crypto.test.mjs',
   'test/archive.test.mjs',
   'test/archive-failure.test.mjs',
   'test/multi-instance.test.mjs',

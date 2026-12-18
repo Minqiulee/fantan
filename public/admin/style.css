@@ -284,6 +284,9 @@
   }
   .modal .m-input:focus { border-color:var(--accent); }
   .modal .m-input::placeholder { color:#68789a; }
+  .modal .m-err { min-height:18px; margin:-10px 0 12px; font-size:12.5px; line-height:1.5; color:var(--bad);
+    white-space:pre-line; text-align:left; }
+  .modal .m-err:empty { display:none; }
   .modal .m-actions { display:flex; gap:10px; }
   .modal .m-actions button { flex:1; padding:13px 0; font-size:16px; font-weight:700; font-family:inherit;
     border:none; border-radius:12px; cursor:pointer; letter-spacing:1px; transition:transform .08s ease, opacity .2s; }

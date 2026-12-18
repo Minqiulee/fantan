@@ -1288,6 +1288,27 @@ function checkPlayerPassword(input) {
   return crypto.timingSafeEqual(h, playerPwHash);
 }
 
+/**
+ * 载入会员号加密公钥（非机密公共参数）。
+ * 来源优先级：环境变量 MEMBER_VAULT_PUBLIC_KEY 与库中 app_config.member_vault_public_key。
+ * 两边不一致时拒绝启动（不同公钥混用会让历史密文永久无法解开）。
+ * 没有公钥允许启动，但 /api/scan 会返回 503，直到管理员在页面设置密码并上传公钥。
+ */
+async function loadMemberVaultPublicKey() {
+  const stored = await db.getConfig('member_vault_public_key');
+  const current = memberId.hasPublicKey() ? memberId.publicKey() : '';
+  if (stored && current && stored !== current) {
+    throw new Error('app_config 中的会员号加密公钥与环境变量 MEMBER_VAULT_PUBLIC_KEY 不一致');
+  }
+  if (stored) {
+    if (!current) memberId.setPublicKey(stored);
+    console.log('[member-id] 已载入库中会员号加密公钥');
+  } else if (current) {
+    // 环境变量预置的公钥同样落库，供其他实例/重启后统一读取（只存公钥，不是密钥）
+    await db.insertConfigIfAbsent('member_vault_public_key', current);
+  }
+}
+
 /** 读取（首次则生成）绑定令牌签名密钥，存 app_config，重启后复用。 */
 async function loadBindSecret() {
   let v = await db.getConfig('player_bind_secret');
@@ -1960,8 +1981,9 @@ function buildCsv(header, rows) {
 
 /* 列头常量：**顺序即契约**，下游脚本按位置/列名解析，改动等于破坏对账。
  * 对账导出不包含场次号/场次ID/场次名称等场次维度列（场次只用于导出筛选与文件名）。
- * 「会员号密文」是 member_enc 原文（`mid:v<n>:…`），供授权复原时喂给
- *   scripts/member-decrypt.mjs；密文每次加密结果不同，不能当关联键。
+ * 「会员号密文」列输出 `member_enc`（`midp:v1:…` 公钥混合加密令牌）；服务端没有私钥，
+ *   **无法解密**。管理员浏览器在输入「会员号加密密码」解锁本机私钥后，逐条解密并把
+ *   下载文件里的该列改写为「会员号」原文；直接调用接口只能拿到密文。
  * 「特殊数字命中」「奖品」「特殊数字奖品」按该轮绑定的规则版本（rule_version）计算：
  *   无规则版本/未配置对应文案/未提交时置空，绝不编造默认文案。
  * 列头不含积分/总分字段——系统只记录每次猜测与实际开奖是否匹配。 */
@@ -2487,7 +2509,22 @@ async function handleApi(req, res, url) {
     const deviceId = normalizeDeviceId(body.deviceId);
     if (!deviceId) return json(res, 400, { ok: false, code: 'device_invalid' });
 
-    // 加密就在这一层做：ref 给主键与接口，enc 给落库，maskedId 给页面
+    // 加密公钥可能由管理员在页面上传并存在 app_config：多实例/热更新时按需懒加载。
+    // 没有公钥就拒绝登记（503），绝不退回明文或旧版可解密方案。
+    if (!memberId.hasPublicKey()) {
+      try {
+        const storedKey = await db.getConfig('member_vault_public_key');
+        if (storedKey) memberId.setPublicKey(storedKey);
+      } catch (e) {
+        console.error('[member-id] 读取会员号公钥失败：' + e.message);
+      }
+    }
+    if (!memberId.hasPublicKey()) {
+      return json(res, 503, { ok: false, code: 'member_vault_not_initialized' });
+    }
+
+    // 加密就在这一层做：ref 给主键与接口，enc 给落库，maskedId 给页面。
+    // seal 使用管理员公钥做混合加密；服务端没有私钥，不能解密自己写入的数据。
     const id = memberId.ref(content);
     const enc = memberId.seal(content);
     const maskedId = memberId.mask(content);
@@ -3140,6 +3177,17 @@ async function handleApi(req, res, url) {
 
     const header = CSV_DETAIL_HEADER;
     const data = await db.archiveEntryRows(range.from, range.to, sidFilter);
+    // 服务端不持有会员号私钥：只输出公钥密文，解密只能由管理员浏览器输入密码后完成。
+    // 历史行缺密文如实留空，不伪造也不做任何旧版密钥兜底。
+    for (const r of data) {
+      if (!r.member_enc) continue;
+      try {
+        memberId.decodeRow(r.member_id, r.member_enc);
+      } catch (e) {
+        console.error('[archive] CSV 导出失败：会员号密文格式异常或与 ref 不一致');
+        return json(res, 500, { ok: false, code: 'member_cipher_invalid' });
+      }
+    }
     const rows = data.map((r) => {
       const submitted = !!r.submitted;
       const oeHit = submitted && !!r.odd_even_hit;
@@ -3174,7 +3222,6 @@ async function handleApi(req, res, url) {
         Number(r.drawn_number),
         r.drawn_odd_even,
         fmtArchiveTime(r.locked_at),
-        // member_enc 为 NULL 只会出现在加密改造之前的历史归档行（不回填），如实留空
         r.member_enc || '',
         r.odd_even == null ? '' : r.odd_even,
         r.number == null ? '' : Number(r.number),
@@ -3226,6 +3273,66 @@ async function handleApi(req, res, url) {
    * **对正在进行的场次没有任何影响**，只有之后新建的场次才锁定它。
    * 两个接口分开只是为了让管理界面按区块编辑，落库永远是一整套快照：
    * 改四档时特殊数字沿用当前最新版（反之亦然），不会把另一块清空。 */
+
+  /* ---------------- 会员号公钥登记（仅管理员） ----------------
+   * 管理员浏览器在设置「会员号加密密码」时本地生成 RSA 密钥对：
+   *   - 公钥（非机密）上传到这里，服务端只保存公钥并向 /api/scan 提供加密能力；
+   *   - 私钥用密码经 PBKDF2 派生的密钥加密后只存浏览器本机，绝不上送。
+   * 接口明确拒绝任何 password / privateKey / key 等字段，服务端不接收、不存储密码或私钥。
+   * 公钥一经写入不可覆盖为另一把（否则历史密文永久打不开）；重复上传同一把幂等。 */
+  if (req.method === 'GET' && url.pathname === '/api/member-vault/status') {
+    const admin = await requireAdmin(url.searchParams.get('token') || '');
+    if (!admin) return json(res, 401, { ok: false, code: 'unauthorized' });
+    const mid = memberId.describe();
+    return json(res, 200, {
+      ok: true,
+      initialized: mid.publicKeyConfigured,
+      publicKeyBits: mid.publicKeyBits,
+      scheme: mid.scheme,
+      version: mid.version
+    });
+  }
+
+  if (req.method === 'PUT' && url.pathname === '/api/member-vault/key') {
+    const body = await readBody(req);
+    if (!body) return json(res, 400, { ok: false, code: 'bad_request' });
+    const admin = await requireAdmin(body.token);
+    if (!admin) return json(res, 401, { ok: false, code: 'unauthorized' });
+    const allowed = new Set(['token', 'publicKey']);
+    for (const k of Object.keys(body)) {
+      if (!allowed.has(k)) {
+        if (/pass|secret|private|key|kek|dek|verif/i.test(k)) {
+          return json(res, 400, { ok: false, code: 'forbidden_field', field: k });
+        }
+      }
+    }
+    let pub;
+    try {
+      pub = memberId.normalizePublicKey(body.publicKey);
+    } catch (e) {
+      return json(res, 400, { ok: false, code: 'invalid_public_key' });
+    }
+    const envKey = memberId.publicKey();
+    if (envKey && envKey !== pub) {
+      return json(res, 409, { ok: false, code: 'public_key_mismatch' });
+    }
+    const stored = await db.getConfig('member_vault_public_key');
+    if (stored && stored !== pub) {
+      return json(res, 409, { ok: false, code: 'public_key_mismatch' });
+    }
+    if (!stored) {
+      const r = await db.insertConfigIfAbsent('member_vault_public_key', pub);
+      if (r.value && r.value !== pub) {
+        return json(res, 409, { ok: false, code: 'public_key_mismatch' });
+      }
+    }
+    if (!memberId.hasPublicKey()) memberId.setPublicKey(pub);
+    await audit(req, admin, 'member_vault_key', { target: 'public_key' });
+    const mid = memberId.describe();
+    return json(res, 200, {
+      ok: true, initialized: true, publicKeyBits: mid.publicKeyBits
+    });
+  }
 
   if (req.method === 'GET' && url.pathname === '/api/prize-config') {
     const admin = await requireAdmin(url.searchParams.get('token') || '');
@@ -3855,16 +3962,18 @@ async function start() {
   initPlayerPassword();
   initStaffSessionPassword();
 
-  // 会员号加密密钥先校验：缺配置就直接拒绝启动，不做「明文兜底」。
-  // 放在最前面是因为一旦跑起来，写进库的就只能是密文，密钥不对等于数据永久读不出来。
+  // 会员号盲索引 pepper 先校验：缺配置直接拒绝启动，不做「明文兜底」。
+  // 加密公钥可由环境变量或管理员页面配置；服务端只持有公钥，永远不持有私钥/密码。
   try {
     const mid = memberId.describe();
-    console.log('[member-id] 字段加密就绪：AES-256-GCM + RSA-OAEP 包裹，写入版本 v'
-      + mid.current + '，可用版本 [' + mid.versions.join(',') + ']');
+    console.log('[member-id] 公钥加密就绪：AES-256-GCM + RSA-OAEP 公钥包裹（服务端无私钥），'
+      + (mid.publicKeyConfigured
+        ? '公钥已配置（RSA ' + mid.publicKeyBits + ' 位）'
+        : '公钥尚未配置：需管理员登录 /admin 设置会员号加密密码后才能登记会员'));
   } catch (e) {
-    console.error('[member-id] 会员号加密密钥配置有问题，应用无法启动：');
+    console.error('[member-id] 会员号盲索引密钥配置有问题，应用无法启动：');
     console.error('  ' + e.message);
-    console.error('  生成方法：node scripts/member-keygen.mjs（详见 docs/member-id-encryption.md）');
+    console.error('  请配置 MEMBER_ID_PEPPER（详见 docs/member-id-encryption.md）');
     process.exit(1);
   }
 
@@ -3881,6 +3990,7 @@ async function start() {
     // （ON CONFLICT DO NOTHING），锁万一失效也不会分叉或撞主键。
     await db.withInitLock(async () => {
       await db.initDb();        // 幂等建表（缺失的表 / 新增的列，不改既有数据）
+      await loadMemberVaultPublicKey();
       await loadBindSecret();   // 绑定令牌签名密钥（存 app_config，重启复用）
       // 规则版本要先于场次就绪：新建场次会锁定「当时的最新一版」，
       // bootstrapRules 保证至少有一版，并把版本化之前建的场次挂到最早一版

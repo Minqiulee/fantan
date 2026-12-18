@@ -158,7 +158,7 @@ describe('竞猜归档与对账', () => {
     assert.equal(one.rounds, 1, '轮次数不能被 join 放大');
   });
 
-  it('明细 CSV：列头稳定、逐人命中正确、含逗号的会员号被转义', async () => {
+  it('明细 CSV：列头稳定、逐人命中正确、会员号只输出可解密密文', async () => {
     const r = await exportCsv(api, token, { level: 'detail' });
     assert.equal(r.status, 200);
     assert.match(r.headers.get('content-type'), /text\/csv/);
@@ -169,18 +169,18 @@ describe('竞猜归档与对账', () => {
     const table = toTable(r.text);
     assert.deepEqual(table.header, CSV_DETAIL_HEADER, '列头顺序即契约');
     assert.equal(table.rows.length, 3);
-    // 会员号原文（含逗号的 M,003）不得出现在导出里
-    assert.ok(!r.text.includes('M,003'), '导出不得包含会员号原文');
+    // 服务端无私钥：CSV 的「会员号密文」列只输出 midp:v1 公钥密文，绝不出现会员号原文；
+    // 管理员浏览器用密码解锁私钥后再逐条解密（这里用测试私钥验证密文确实可还原）。
+    const decoded = table.records.map((rec) => openMember(rec['会员号密文'])).sort();
+    assert.deepEqual(decoded, ['M,003', 'M001', 'M002'], '密文必须能用对应私钥还原成会员号原文');
     for (const rec of table.records) {
-      // 会员号密文：格式对得上，且能反解回原文（供 member-decrypt.mjs 使用）
-      assert.match(rec['会员号密文'], /^mid:v\d+:[A-Za-z0-9_-]+:[A-Za-z0-9_-]+:[A-Za-z0-9_-]+$/,
-        '会员号密文必须是 mid:v<n>:… 五段密文');
+      assert.match(rec['会员号密文'], /^midp:v1:m_[0-9a-f]{32}:/, '会员号密文列必须是 midp:v1 令牌');
       assert.equal(rec['轮次号'], '1');
     }
-    // 按密文解出的原文与 ref 指向同一个人
     for (const plain of ['M001', 'M002', 'M,003']) {
-      const row = rowOf(table, memberRef(plain));
-      assert.equal(openMember(row['会员号密文']), plain, '解密结果必须与 ref 指向同一个会员');
+      assert.ok(!r.text.includes(plain), 'CSV 正文不得出现会员号明文：' + plain);
+      assert.equal(rowsOf(table, plain).length, 1, '原文能匹配到一行');
+      assert.equal(rowsOf(table, memberRef(plain)).length, 1, 'ref 与密文必须指向同一个人');
     }
 
     const m1 = rowOf(table, memberRef('M001'));
