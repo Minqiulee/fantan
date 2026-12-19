@@ -178,7 +178,7 @@
       </div>
     </div>
 
-    <!-- 会员号加密密码（仅本机浏览器；密码与派生密钥不上送、不落服务器） -->
+    <!-- 会员号加密密码（密码不上送；私钥经 Argon2id 加密成备份存服务端，任意浏览器可解锁） -->
     <div id="memberPwdView" class="hidden">
       <button class="back-link" type="button" id="memberPwdBack">← <span data-i18n="adminBack">返回</span></button>
       <div class="card">
@@ -538,6 +538,7 @@
   </div>
 </div>
 
+<script src="/vendor/argon2.umd.min.js"></script>
 <script src="/shared/member-vault-crypto.js"></script>
 <script src="/admin/app.js"></script>
 </body>

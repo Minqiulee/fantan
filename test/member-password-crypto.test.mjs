@@ -1,10 +1,11 @@
 /**
- * 会员号加密密码 / 密文解密（浏览器本地模块）单测。
+ * 会员号加密密码 / 私钥备份 / 密文解密（浏览器本地模块）单测。
  *
  * 约束：
- *   - 密码只来自用户输入，经 PBKDF2-SHA256(600000, 随机 16B 盐) 派生 AES-256-GCM 密钥；
- *   - 本机 envelope 只保存「私钥口令信封」：正确密码可解出私钥/公钥，错误密码不可解；
- *   - envelope 不含密码、派生密钥或私钥明文；篡改版本/盐/IV/密文/标签必须被拒绝；
+ *   - 密码只来自用户输入，经 Argon2id(64 MiB、3 轮、并行度 1、随机 16B 盐) 派生 AES-256-GCM 密钥；
+ *   - envelope 是可上传服务端的「私钥备份」密文：正确密码可解出私钥/公钥，错误密码不可解；
+ *   - envelope 不含密码、派生密钥或私钥明文；篡改版本/参数/盐/IV/密文/标签必须被拒绝；
+ *   - 只支持当前 v2（Argon2id）信封；旧版 v1（PBKDF2）信封按 INVALID_DATA 拒绝；
  *   - midp:v1 令牌只能用解锁出的私钥解密；标签/结构/脱敏标签/私钥任一不符即整批失败。
  */
 import { describe, it } from 'node:test';
@@ -17,6 +18,8 @@ const MC = require('../public/shared/member-vault-crypto.js');
 const { createCodec } = require('../lib/member-id.js');
 
 const webcrypto = globalThis.crypto || crypto.webcrypto;
+const enc = (s) => new TextEncoder().encode(s);
+const b64url = (buf) => Buffer.from(buf).toString('base64url');
 
 const PWD = 'Unit-Test-Pass-987!';
 
@@ -45,17 +48,20 @@ async function makeKeys() {
   return { keys, payload };
 }
 
-describe('会员号加密密码：本机私钥信封（口令加密）', () => {
+describe('会员号加密密码：本机私钥备份信封（Argon2id 加密）', () => {
   it('正确密码可解回私钥/公钥；envelope 不含密码、私钥或密钥片段', async () => {
     const { keys, payload } = await makeKeys();
     const env = await MC.encrypt(PWD, payload);
-    assert.equal(env.v, 1);
+    assert.equal(env.v, 2);
     assert.equal(env.alg, 'AES-256-GCM');
-    assert.equal(env.kdf, 'PBKDF2-SHA256');
-    assert.equal(env.iter, 600000);
+    assert.equal(env.kdf, 'ARGON2ID');
+    assert.equal(env.mem, 65536);
+    assert.equal(env.iter, 3);
+    assert.equal(env.par, 1);
     assert.match(env.salt, /^[A-Za-z0-9_-]+$/);
     assert.match(env.iv, /^[A-Za-z0-9_-]+$/);
     assert.match(env.ct, /^[A-Za-z0-9_-]+$/);
+    assert.deepEqual(Object.keys(env).sort(), ['alg', 'ct', 'iter', 'iv', 'kdf', 'mem', 'par', 'salt', 'v']);
 
     const raw = JSON.stringify(env);
     assert.ok(!raw.includes(PWD), 'envelope 里不能出现密码');
@@ -67,6 +73,7 @@ describe('会员号加密密码：本机私钥信封（口令加密）', () => {
 
     const got = await MC.decrypt(env, PWD);
     assert.equal(got.magic, MC.MAGIC);
+    assert.equal(got.v, MC.VERSION);
     assert.equal(got.check, MC.CHECK_TEXT);
     assert.equal(got.privateKey, keys.privateKey);
     assert.equal(got.publicKey, keys.publicKey);
@@ -102,22 +109,27 @@ describe('会员号加密密码：本机私钥信封（口令加密）', () => {
     await assert.rejects(() => MC.decrypt(env, ''), (e) => e.code === 'INVALID_PASSWORD');
   });
 
-  it('异常 envelope：版本/算法/KDF/迭代/盐/IV/密文/编码异常在 KDF 前拒绝（INVALID_DATA）', async () => {
+  it('异常 envelope：版本/算法/KDF/参数/盐/IV/密文/编码异常在 KDF 前拒绝（INVALID_DATA）', async () => {
     const { payload } = await makeKeys();
     const env = await MC.encrypt(PWD, payload);
     const bad = [
-      { ...env, v: 2 },
+      { ...env, v: 3 },
+      { ...env, v: 0 },
       { ...env, alg: 'AES-128-GCM' },
+      { ...env, kdf: 'PBKDF2-SHA256' },
       { ...env, kdf: 'scrypt' },
+      { ...env, mem: 19456 },
+      { ...env, mem: 65537 },
       { ...env, iter: 1 },
-      { ...env, iter: 600001 },
+      { ...env, iter: 4 },
+      { ...env, par: 2 },
       { ...env, salt: env.salt.slice(0, 8) },
       { ...env, iv: 'short' },
       { ...env, iv: env.iv + '=' },
       { ...env, iv: '!' + env.iv.slice(1) },
       { ...env, ct: env.ct.slice(0, 20) },
       { ...env, ct: 'not valid base64!' },
-      { ...env, ct: env.ct.slice(0, -1) },
+      { ...env, ct: env.ct.slice(0, 21) },
       { ...env, ct: env.ct + '==' }
     ];
     for (const b of bad) {
@@ -132,10 +144,7 @@ describe('会员号加密密码：本机私钥信封（口令加密）', () => {
   it('篡改密文/盐/IV：认证失败（DECRYPT_FAILED）', async () => {
     const { payload } = await makeKeys();
     const env = await MC.encrypt(PWD, payload);
-    const flip = (b64) => {
-      const s = b64[0] === 'A' ? 'B' + b64.slice(1) : 'A' + b64.slice(1);
-      return s;
-    };
+    const flip = (b64) => (b64[0] === 'A' ? 'B' : 'A') + b64.slice(1);
     await assert.rejects(() => MC.decrypt({ ...env, ct: flip(env.ct) }, PWD), (e) => e.code === 'DECRYPT_FAILED');
     await assert.rejects(() => MC.decrypt({ ...env, salt: flip(env.salt) }, PWD), (e) => e.code === 'DECRYPT_FAILED');
     await assert.rejects(() => MC.decrypt({ ...env, iv: flip(env.iv) }, PWD), (e) => e.code === 'DECRYPT_FAILED');
@@ -143,7 +152,7 @@ describe('会员号加密密码：本机私钥信封（口令加密）', () => {
 
   it('载荷校验：私钥/公钥必须是非空规范 base64，拒绝异常结构与超长值', () => {
     const base = { magic: MC.MAGIC, v: MC.VERSION, check: MC.CHECK_TEXT };
-    const pub = 'A'.repeat(0) + Buffer.from('dummy-public').toString('base64');
+    const pub = Buffer.from('dummy-public').toString('base64');
     const priv = Buffer.from('dummy-private').toString('base64');
     assert.equal(MC.validatePayload({ ...base, privateKey: priv, publicKey: pub }), true);
     assert.equal(MC.validatePayload({ ...base, privateKey: '', publicKey: pub }), false);
@@ -156,9 +165,8 @@ describe('会员号加密密码：本机私钥信封（口令加密）', () => {
     assert.equal(MC.validatePayload({ ...base, privateKey: priv, publicKey: 'A'.repeat(8193) }), false, '超长');
     assert.equal(MC.validatePayload({ ...base, privateKey: priv, publicKey: pub, createdAt: 'not-a-date' }), false);
     assert.equal(MC.validatePayload({ ...base, magic: 'other', privateKey: priv, publicKey: pub }), false);
-    assert.equal(MC.validatePayload({ ...base, v: 2, privateKey: priv, publicKey: pub }), false);
+    assert.equal(MC.validatePayload({ ...base, v: 1, privateKey: priv, publicKey: pub }), false);
     assert.equal(MC.validatePayload({ ...base, check: 'WRONG', privateKey: priv, publicKey: pub }), false);
-    assert.equal(MC.validatePayload({ ...base, v: 1, check: MC.CHECK_TEXT }), false);
     assert.equal(MC.validatePayload(null), false);
     assert.equal(MC.validatePayload([]), false);
   });
@@ -170,6 +178,22 @@ describe('会员号加密密码：本机私钥信封（口令加密）', () => {
     await assert.rejects(() => MC.encrypt(PWD, { publicKey: keys.publicKey }), (e) => e.code === 'INVALID_DATA');
     await assert.rejects(() => MC.encrypt(PWD, { privateKey: 'bad', publicKey: keys.publicKey }), (e) => e.code === 'INVALID_DATA');
     await assert.rejects(() => MC.encrypt(PWD, null), (e) => e.code === 'INVALID_DATA');
+  });
+
+  it('旧版 v1（PBKDF2）信封不再兼容：结构校验直接 INVALID_DATA，不进入 KDF', async () => {
+    const { keys, payload } = await makeKeys();
+    const legacy = {
+      v: 1, alg: 'AES-256-GCM', kdf: 'PBKDF2-SHA256', iter: 600000,
+      salt: b64url(crypto.randomBytes(16)), iv: b64url(crypto.randomBytes(12)),
+      ct: b64url(crypto.randomBytes(64))
+    };
+    await assert.rejects(() => MC.decrypt(legacy, PWD), (e) => e.code === 'INVALID_DATA');
+    assert.throws(() => MC.validateEnvelope(legacy), (e) => e.code === 'INVALID_DATA');
+    assert.equal(MC.LEGACY_VERSION, undefined);
+    assert.equal(MC.LEGACY_KDF, undefined);
+    assert.equal(typeof MC.encrypt, 'function');
+    assert.ok(payload);
+    assert.ok(keys);
   });
 });
 
@@ -283,7 +307,6 @@ describe('会员号密文解密：midp:v1 令牌（持私钥）', () => {
     await assert.rejects(() => MC.decryptMemberTokens('not-base64', tokens), (e) => e.code === 'INVALID_DATA');
     await assert.rejects(() => MC.decryptMemberTokens(null, tokens), (e) => e.code === 'INVALID_DATA');
     await assert.rejects(() => MC.decryptMemberTokens(keys.privateKey, [tokens[0], 'midp:v1:bad']), (e) => e.code === 'INVALID_DATA');
-    // 非私钥内容（随便一段 base64）导入失败 → INVALID_DATA
     await assert.rejects(
       () => MC.decryptMemberTokens(Buffer.from('not a private key').toString('base64'), tokens),
       (e) => e.code === 'INVALID_DATA'

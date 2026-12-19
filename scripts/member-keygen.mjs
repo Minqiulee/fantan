@@ -5,9 +5,10 @@
  * 新架构（midp:v1 公钥混合加密）下，服务端只需要两样公开/半公开配置：
  *   1. MEMBER_ID_PEPPER：盲索引 HMAC 密钥（本脚本生成，base64，≥32 字节，上线后不可更换）；
  *   2. 会员号加密公钥：由管理员在管理界面「会员号加密密码」首次设置时，
- *      在浏览器本地生成 RSA-2048 密钥对后只上传公钥（存在 app_config.member_vault_public_key）。
+ *      在浏览器本地生成 RSA-2048 密钥对后上传公钥（app_config.member_vault_public_key），
+ *      并把用 Argon2id 加密的私钥备份密文上传到 app_config.member_vault_key_backup。
  *
- * 本脚本**不生成也不输出任何私钥**：私钥只存在于管理员浏览器，由密码派生的密钥加密保存。
+ * 本脚本**不生成也不输出任何私钥**：服务端只存加密备份密文，没有密码解不开。
  * 如果输出私钥到环境变量/终端，服务端就又能绕过密码解密，架构上不允许。
  *
  *   node scripts/member-keygen.mjs                  # 生成 pepper（首次上线）
@@ -56,4 +57,4 @@ if (!reuse) {
 console.log('MEMBER_ID_PEPPER=' + pepper);
 console.log('# 会员号加密公钥不在环境变量里生成：');
 console.log('# 启动后由管理员在 /admin →「会员号加密密码」设置密码，浏览器本地生成 RSA-2048 密钥对并只上传公钥。');
-console.log('# 私钥由密码派生密钥加密后只存该浏览器 localStorage，服务端永远拿不到。');
+console.log('# 私钥明文只在管理员浏览器；服务端只存 Argon2id 加密的备份密文，任意浏览器凭正确密码可解锁。');

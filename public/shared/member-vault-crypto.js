@@ -1,13 +1,17 @@
 /* =========================================================================
- * 会员号加密密码 / 密文解密（仅浏览器端）—— 密码派生密钥 + AES-256-GCM
+ * 会员号加密密码 / 私钥备份 / 密文解密（仅浏览器端）
  * -------------------------------------------------------------------------
- * 两类密码学操作都在这里，服务端没有任何对应实现：
+ * 三类密码学操作都在这里，服务端没有任何对应实现：
  *
- * 1) 管理员本机私钥信封（口令加密）
+ * 1) 密码包裹的私钥备份（v2：Argon2id + AES-256-GCM）
  *    - 密码只来自用户输入，仅存在于当前页面内存，绝不发送或落盘到服务器；
- *    - 每次加密生成随机 16 字节盐，PBKDF2-SHA256（600000 次）派生 AES-256-GCM 密钥；
+ *    - 每次加密生成随机 16 字节盐，Argon2id（64 MiB、3 轮、并行度 1）派生 32 字节密钥；
  *    - 明文中只放 RSA 私钥/公钥（PKCS8/SPKI base64）与协议校验串；
- *    - envelope 只含版本、KDF 公共参数、盐、随机 IV 与密文，不含密码、派生密钥或私钥明文。
+ *    - envelope 只含版本、KDF 公共参数、盐、随机 IV 与密文；可上传服务端做加密备份，
+ *      任意浏览器输入正确密码都能解出私钥（服务端拿到备份也无法离线以外的方式解密）。
+ *    - Argon2id 由同目录 vendor/argon2.umd.min.js（hash-wasm）提供，纯前端 WASM。
+ *
+ *    只接受当前 v2（Argon2id）信封；旧版 PBKDF2 信封一律按 INVALID_DATA 拒绝。
  *
  * 2) 会员号密文解密（midp:v1 令牌）
  *    - 用密码解锁出的 RSA 私钥解开令牌里被 RSA-OAEP-SHA256 包裹的 DEK；
@@ -22,17 +26,21 @@
 })(typeof globalThis !== 'undefined' ? globalThis : (typeof window !== 'undefined' ? window : this), function () {
   'use strict';
 
-  var VERSION = 1;
-  var MAGIC = 'oe-member-key-vault-v1';
-  var CHECK_TEXT = 'VAULT-CHECK-v1';
+  var VERSION = 2;
+  var MAGIC = 'oe-member-key-vault-v2';
+  var CHECK_TEXT = 'VAULT-CHECK-v2';
   var ALG = 'AES-256-GCM';
-  var KDF = 'PBKDF2-SHA256';
-  var ITERATIONS = 600000;
+  var KDF = 'ARGON2ID';
+  var ARGON2_MEMORY_KIB = 65536;   // 64 MiB
+  var ARGON2_ITERATIONS = 3;
+  var ARGON2_PARALLELISM = 1;
+  var KEY_BYTES = 32;
   var SALT_BYTES = 16;
   var IV_BYTES = 12;
   var MAX_CT_CHARS = 32768;
   var MAX_KEY_B64 = 8192;
-  var VAULT_AAD = 'oe-member-key-vault-v1';
+  var VAULT_AAD = 'oe-member-key-vault-v2';
+
   var TOKEN_AAD_PREFIX = 'member_id|midp|v1|';
   var TOKEN_PARTS = 8;
 
@@ -50,9 +58,23 @@
     return c;
   }
 
+  /** Argon2id WASM：浏览器由 /vendor/argon2.umd.min.js 挂到 globalThis.hashwasm；Node 单测走 require。 */
+  function getArgon2() {
+    var g = typeof globalThis !== 'undefined' ? globalThis : null;
+    if (g && g.hashwasm && typeof g.hashwasm.argon2id === 'function') return g.hashwasm;
+    if (typeof require === 'function') {
+      try {
+        var m = require('../vendor/argon2.umd.min.js');
+        if (m && typeof m.argon2id === 'function') return m;
+      } catch (e) { /* 浏览器无 require */ }
+    }
+    return null;
+  }
+
   function isSupported() {
     var c = getCrypto();
-    return !!(c && c.subtle && typeof TextEncoder !== 'undefined' && typeof TextDecoder !== 'undefined');
+    return !!(c && c.subtle && getArgon2()
+      && typeof TextEncoder !== 'undefined' && typeof TextDecoder !== 'undefined');
   }
 
   function utf8Encode(s) { return new TextEncoder().encode(String(s)); }
@@ -95,8 +117,7 @@
       throw vaultError('INVALID_DATA');
     }
     // 重新编码必须还原：拒绝非规范 base64（多余填充位等）
-    var re = b64Encode(bytes);
-    if (re !== str) throw vaultError('INVALID_DATA');
+    if (b64Encode(bytes) !== str) throw vaultError('INVALID_DATA');
     return bytes;
   }
 
@@ -131,21 +152,35 @@
       && str.length % 4 === 0 && B64_RE.test(str);
   }
 
-  /** 密码 → AES-256-GCM 密钥：随机盐 + PBKDF2-SHA256。密码不做 trim/归一化。 */
-  function deriveKey(c, password, salt) {
+  function importAesKey(c, keyBytes) {
+    return c.subtle.importKey('raw', keyBytes, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt'])
+      .then(function (k) { keyBytes.fill(0); return k; }, function (e) { keyBytes.fill(0); throw e; });
+  }
+
+  /** Argon2id(密码, 随机盐) → AES-256-GCM 密钥。密码不做 trim/归一化。 */
+  function deriveArgon2Key(c, password, salt) {
+    var hw = getArgon2();
+    if (!hw) return Promise.reject(vaultError('UNSUPPORTED'));
     var passBytes = utf8Encode(password);
-    return c.subtle.importKey('raw', passBytes, 'PBKDF2', false, ['deriveKey']).then(function (baseKey) {
+    return hw.argon2id({
+      password: passBytes,
+      salt: salt,
+      parallelism: ARGON2_PARALLELISM,
+      iterations: ARGON2_ITERATIONS,
+      memorySize: ARGON2_MEMORY_KIB,
+      hashLength: KEY_BYTES,
+      outputType: 'binary'
+    }).then(function (hash) {
       passBytes.fill(0);
-      return c.subtle.deriveKey(
-        { name: 'PBKDF2', salt: salt, iterations: ITERATIONS, hash: 'SHA-256' },
-        baseKey,
-        { name: 'AES-GCM', length: 256 },
-        false,
-        ['encrypt', 'decrypt']
-      );
+      var keyBytes = hash instanceof Uint8Array ? hash : new Uint8Array(hash);
+      if (keyBytes.length !== KEY_BYTES) {
+        keyBytes.fill(0);
+        throw vaultError('UNSUPPORTED');
+      }
+      return importAesKey(c, keyBytes);
     }, function (e) {
       passBytes.fill(0);
-      throw e;
+      throw (e && e.code ? e : vaultError('UNSUPPORTED'));
     });
   }
 
@@ -159,10 +194,14 @@
     return true;
   }
 
+  /** 校验 v2（Argon2id）私钥备份信封；任何字段异常在 KDF 之前抛 INVALID_DATA。 */
   function validateEnvelope(env) {
     if (!env || typeof env !== 'object' || Array.isArray(env)) throw vaultError('INVALID_DATA');
     if (env.v !== VERSION) throw vaultError('INVALID_DATA');
-    if (env.alg !== ALG || env.kdf !== KDF || env.iter !== ITERATIONS) throw vaultError('INVALID_DATA');
+    if (env.alg !== ALG || env.kdf !== KDF) throw vaultError('INVALID_DATA');
+    if (env.mem !== ARGON2_MEMORY_KIB || env.iter !== ARGON2_ITERATIONS || env.par !== ARGON2_PARALLELISM) {
+      throw vaultError('INVALID_DATA');
+    }
     if (typeof env.ct !== 'string' || !env.ct || env.ct.length > MAX_CT_CHARS) throw vaultError('INVALID_DATA');
     var salt = b64urlDecodeStrict(env.salt);
     var iv = b64urlDecodeStrict(env.iv);
@@ -174,8 +213,9 @@
   }
 
   /**
-   * 用密码加密本机私钥载荷。payload: { privateKey, publicKey, createdAt? }
-   * 返回可序列化的 envelope（不含密码、派生密钥或私钥明文）。
+   * 用密码加密私钥，返回可序列化、可上传服务端做备份的 v2 envelope。
+   * payload: { privateKey, publicKey, createdAt? }
+   * envelope 不含密码、派生密钥或私钥明文。
    */
   function encrypt(password, payload) {
     if (typeof password !== 'string' || !password || !password.trim()) {
@@ -183,6 +223,7 @@
     }
     var c = getCrypto();
     if (!c) return Promise.reject(vaultError('UNSUPPORTED'));
+    if (!getArgon2()) return Promise.reject(vaultError('UNSUPPORTED'));
     var data = {
       magic: MAGIC,
       v: VERSION,
@@ -197,7 +238,7 @@
     var salt = c.getRandomValues(new Uint8Array(SALT_BYTES));
     var iv = c.getRandomValues(new Uint8Array(IV_BYTES));
     var aad = utf8Encode(VAULT_AAD);
-    return deriveKey(c, password, salt).then(function (key) {
+    return deriveArgon2Key(c, password, salt).then(function (key) {
       return c.subtle.encrypt(
         { name: 'AES-GCM', iv: iv, additionalData: aad, tagLength: 128 },
         key,
@@ -209,7 +250,9 @@
         v: VERSION,
         alg: ALG,
         kdf: KDF,
-        iter: ITERATIONS,
+        mem: ARGON2_MEMORY_KIB,
+        iter: ARGON2_ITERATIONS,
+        par: ARGON2_PARALLELISM,
         salt: b64urlEncode(salt),
         iv: b64urlEncode(iv),
         ct: b64urlEncode(new Uint8Array(ctBuf))
@@ -220,9 +263,23 @@
     });
   }
 
+  function finishDecryptPayload(plainBuf, validator) {
+    var plain = new Uint8Array(plainBuf);
+    var text;
+    try {
+      text = utf8DecodeStrict(plain);
+    } finally {
+      plain.fill(0);
+    }
+    var payload;
+    try { payload = JSON.parse(text); } catch (e) { throw vaultError('INVALID_DATA'); }
+    if (!validator(payload)) throw vaultError('INVALID_DATA');
+    return payload;
+  }
+
   /**
-   * 用密码解密本机私钥信封。
-   * 信封结构/参数非法 → INVALID_DATA（KDF 之前拒绝）；
+   * 用密码解开私钥信封（仅当前 v2：Argon2id + AES-256-GCM）。
+   * 信封结构/版本/参数非法 → INVALID_DATA（KDF 之前拒绝；旧 v1 信封同样按此拒绝）；
    * 密码错误或密文/盐/IV/标签被改 → DECRYPT_FAILED；
    * 认证通过但载荷校验不符 → INVALID_DATA。
    */
@@ -232,6 +289,9 @@
     }
     var c = getCrypto();
     if (!c) return Promise.reject(vaultError('UNSUPPORTED'));
+    if (!envelope || typeof envelope !== 'object' || Array.isArray(envelope)) {
+      return Promise.reject(vaultError('INVALID_DATA'));
+    }
     var parsed;
     try {
       parsed = validateEnvelope(envelope);
@@ -239,22 +299,16 @@
       return Promise.reject(e);
     }
     var aad = utf8Encode(VAULT_AAD);
-    return deriveKey(c, password, parsed.salt).then(function (key) {
+    return deriveArgon2Key(c, password, parsed.salt).then(function (key) {
       return c.subtle.decrypt(
         { name: 'AES-GCM', iv: parsed.iv, additionalData: aad, tagLength: 128 },
         key,
         parsed.ct
       );
     }).then(function (plainBuf) {
-      var plain = new Uint8Array(plainBuf);
-      var text = utf8DecodeStrict(plain);
-      plain.fill(0);
-      var payload;
-      try { payload = JSON.parse(text); } catch (e) { throw vaultError('INVALID_DATA'); }
-      if (!validatePayload(payload)) throw vaultError('INVALID_DATA');
-      return payload;
+      return finishDecryptPayload(plainBuf, validatePayload);
     }, function (e) {
-      if (e && e.code === 'INVALID_DATA') throw e;
+      if (e && (e.code === 'INVALID_DATA' || e.code === 'UNSUPPORTED')) throw e;
       throw vaultError('DECRYPT_FAILED');
     });
   }
@@ -357,7 +411,11 @@
     VERSION: VERSION,
     MAGIC: MAGIC,
     CHECK_TEXT: CHECK_TEXT,
-    ITERATIONS: ITERATIONS,
+    ALG: ALG,
+    KDF: KDF,
+    ARGON2_MEMORY_KIB: ARGON2_MEMORY_KIB,
+    ARGON2_ITERATIONS: ARGON2_ITERATIONS,
+    ARGON2_PARALLELISM: ARGON2_PARALLELISM,
     isSupported: isSupported,
     validatePayload: validatePayload,
     validateEnvelope: validateEnvelope,

@@ -392,7 +392,7 @@
     if (name === 'account') { loadAccounts(); }
     if (name === 'audit') { auditLoaded = true; refreshAudit(); }
     if (name === 'prize') { prizeLoaded = true; loadPrizes(); }
-    if (name === 'memberPwd') renderMemberPwdStatus();
+    if (name === 'memberPwd') { renderMemberPwdStatus(); loadMemberVaultServerState(); }
     if (on) { try { window.scrollTo(0, 0); } catch (e) { /* 忽略 */ } }
   }
 
@@ -464,24 +464,32 @@
       .catch(function () {});
   }
 
-  /* ---------- 会员号加密密码（仅本机浏览器；服务端只保存公钥，密码/私钥不上送） ----------
+  /* ---------- 会员号加密密码（Argon2id 加密私钥备份；密码不上送） ----------
    * 密钥来源与派生：
    *   - 首次设置时浏览器本地生成 RSA-2048 密钥对（公钥加密会员号 / 私钥解密）；
-   *   - 私钥用用户输入的密码经 PBKDF2-SHA256(600000 次 + 随机 16B 盐) 派生的
-   *     AES-256-GCM 密钥加密后只存本机 localStorage；密码与私钥明文绝不离开页面；
-   *   - 仅公钥上传服务端，供 /api/scan 加密会员号；服务端无私钥、无密码、无法解密。
+   *   - 私钥用用户输入的密码经 Argon2id（64 MiB、3 轮、并行度 1、随机 16B 盐）
+   *     派生 32 字节密钥后以 AES-256-GCM 加密，形成「私钥备份」信封；
+   *   - 公钥与私钥备份上传服务端（app_config），密码、派生密钥、私钥明文绝不上送；
+   *   - 任意浏览器输入正确密码都能取回备份、解出同一把私钥并解密 midp:v1 密文；
+   *   - 改密只重包同一把私钥并覆盖服务端备份，旧密码立即失效；会员号密文无需重写。
    * 解密失败：
-   *   - 密码错误在解锁本机私钥信封时失败，不进入任何密文解密、不输出明文、不下载；
+   *   - 密码错误在解锁私钥备份时失败（DECRYPT_FAILED），不进入任何密文解密、不输出明文、不下载；
    *   - 私钥正确但会员号密文损坏/被篡改/错配时整份导出取消，不输出部分明文。 */
-  var MEMBER_VAULT_KEY = 'oe_member_key_vault_v1';
+  var MEMBER_VAULT_KEY = 'oe_member_key_vault_v2';
+  var memberVaultServer = { loaded: false, publicKey: null, backup: null };
 
+  /** 读取本机 v2 缓存信封（仅当前 Argon2id 版本；不接受旧 v1/PBKDF2 信封）。 */
   function readMemberVault() {
-    var raw;
-    try { raw = localStorage.getItem(MEMBER_VAULT_KEY); } catch (e) { return { state: 'corrupt', envelope: null }; }
+    var raw = null;
+    try { raw = localStorage.getItem(MEMBER_VAULT_KEY); } catch (e) {
+      return { state: 'corrupt', envelope: null };
+    }
     if (raw == null) return { state: 'none', envelope: null };
     try {
       var env = JSON.parse(raw);
-      if (!env || typeof env !== 'object' || Array.isArray(env)) return { state: 'corrupt', envelope: null };
+      if (!env || typeof env !== 'object' || Array.isArray(env) || env.v !== 2) {
+        return { state: 'corrupt', envelope: null };
+      }
       return { state: 'ok', envelope: env };
     } catch (e) {
       return { state: 'corrupt', envelope: null };
@@ -492,10 +500,32 @@
     var el = $('memberPwdStatus');
     if (!el) return;
     var v = readMemberVault();
-    el.textContent = v.state === 'ok' ? t('memberPwdStatusSet')
-      : (v.state === 'none' ? t('memberPwdStatusUnset') : t('memberPwdStatusCorrupt'));
+    var hasBackup = !!(memberVaultServer.loaded && memberVaultServer.backup);
+    if (hasBackup) el.textContent = t('memberPwdStatusSynced');
+    else if (v.state === 'ok') el.textContent = t('memberPwdStatusLocalOnly');
+    else if (v.state === 'none') el.textContent = t('memberPwdStatusUnset');
+    else el.textContent = t('memberPwdStatusCorrupt');
     var oldRow = $('mpOldRow');
-    if (oldRow) oldRow.classList.toggle('hidden', v.state !== 'ok');
+    if (oldRow) oldRow.classList.toggle('hidden', !(hasBackup || v.state === 'ok'));
+  }
+
+  /** 读取服务端保存的公钥与私钥备份（密文）用于状态展示；失败不覆盖本机判断。 */
+  function loadMemberVaultServerState() {
+    if (!token) return Promise.resolve();
+    return fetch('/api/member-vault/key-backup?token=' + encodeURIComponent(token), { cache: 'no-store' })
+      .then(function (r) {
+        if (r.status === 401) {
+          memberVaultServer = { loaded: false, publicKey: null, backup: null };
+          setTimeout(forceLogout, 0);
+          return null;
+        }
+        return r.json().catch(function () { return null; }).then(function (d) {
+          if (!r.ok || !d || !d.ok) return d;
+          memberVaultServer = { loaded: true, publicKey: d.publicKey || null, backup: d.backup || null };
+          return d;
+        });
+      }).catch(function () { return null; })
+      .then(function () { renderMemberPwdStatus(); });
   }
 
   /** 极简 RFC 4180 CSV 解析：支持 BOM、引号转义与引号内换行。 */
@@ -644,17 +674,66 @@
     });
   }
 
-  /** 用输入密码解锁本机私钥信封 → 拉取服务端密文 CSV → 本地解密 → 生成明文 CSV。 */
+  /** 取服务端保存的私钥备份（密文）；任何浏览器均可取，解不开是因为没有正确密码。 */
+  function fetchMemberVaultBackup() {
+    return fetch('/api/member-vault/key-backup?token=' + encodeURIComponent(token), { cache: 'no-store' })
+      .then(function (r) {
+        if (r.status === 401) {
+          setTimeout(forceLogout, 0);
+          return { err: t('exportPwdUnauthorized'), unauthorized: true };
+        }
+        return r.json().catch(function () { return null; }).then(function (d) {
+          if (!r.ok || !d || !d.ok) {
+            if (d && d.code === 'member_vault_backup_corrupt') return { err: t('exportPwdDataError') };
+            return { err: t('exportPwdExportDataError') };
+          }
+          return { ok: true, publicKey: d.publicKey || null, backup: d.backup || null };
+        });
+      }, function () {
+        return { err: t('exportPwdNetError') };
+      });
+  }
+
+  /**
+   * 用密码解锁私钥：优先用服务端加密备份（跨浏览器 / 其他地方改过密码也以它为准），
+   * 服务端没有备份时才回退到本机 v2 缓存（正常情况下服务端备份始终存在）。
+   */
+  function unlockPrivateKeyWithPassword(pwd) {
+    var MC = window.MemberVaultCrypto;
+    return fetchMemberVaultBackup().then(function (srv) {
+      if (srv.err) return srv;
+      var source = srv.backup;
+      if (!source) {
+        var vault = readMemberVault();
+        if (vault.state === 'none') return { err: t('exportPwdNotSet') };
+        if (vault.state === 'corrupt') return { err: t('exportPwdDataError') };
+        source = vault.envelope;
+      }
+      return MC.decrypt(source, pwd).then(function (payload) {
+        if (!payload || typeof payload.privateKey !== 'string' || !payload.privateKey
+          || typeof payload.publicKey !== 'string' || !payload.publicKey) {
+          return { err: t('exportPwdDataError') };
+        }
+        if (srv.publicKey && payload.publicKey !== srv.publicKey) {
+          return { err: t('exportPwdDataError') };
+        }
+        return { privateKey: payload.privateKey, publicKey: payload.publicKey };
+      }, function (e) {
+        if (e && e.code === 'UNSUPPORTED') return { err: t('memberPwdCryptoUnsupported') };
+        if (e && e.code === 'DECRYPT_FAILED') return { err: t('exportPwdWrong') };
+        return { err: t('exportPwdDataError') };
+      });
+    });
+  }
+
+  /** 密码解锁私钥（服务端备份优先）→ 拉取服务端密文 CSV → 本地解密 → 生成明文 CSV。 */
   function verifyPasswordAndFetchCsv(pwd, q) {
     var MC = window.MemberVaultCrypto;
     if (!MC || typeof MC.isSupported !== 'function' || !MC.isSupported()) {
       return Promise.resolve({ err: t('memberPwdCryptoUnsupported') });
     }
-    var vault = readMemberVault();
-    if (vault.state === 'none') return Promise.resolve({ err: t('exportPwdNotSet') });
-    if (vault.state === 'corrupt') return Promise.resolve({ err: t('exportPwdDataError') });
-    return MC.decrypt(vault.envelope, pwd).then(function (payload) {
-      if (!MC.validatePayload(payload)) return { err: t('exportPwdDataError') };
+    return unlockPrivateKeyWithPassword(pwd).then(function (unlocked) {
+      if (unlocked.err) return unlocked;
       return fetch(q, { cache: 'no-store' }).then(function (r) {
         if (r.status === 401) return { err: t('exportPwdUnauthorized'), unauthorized: true };
         if (!r.ok) return { err: t('exportPwdExportDataError') };
@@ -668,7 +747,7 @@
           }
           var parsed = validateArchiveCsvText(text);
           if (!parsed) return { err: t('exportPwdExportDataError') };
-          return decryptArchiveCsv(parsed, payload.privateKey).then(function (outBuf) {
+          return decryptArchiveCsv(parsed, unlocked.privateKey).then(function (outBuf) {
             var fallback = 'archive-detail-' + (archiveDate || 'all') + '.csv';
             return {
               buf: outBuf,
@@ -678,12 +757,9 @@
             return { err: t('exportPwdTokenError') };
           });
         });
-      }).catch(function () {
+      }, function () {
         return { err: t('exportPwdNetError') };
       });
-    }, function (e) {
-      if (e && e.code === 'INVALID_DATA') return { err: t('exportPwdDataError') };
-      return { err: t('exportPwdWrong') };
     });
   }
 
@@ -701,29 +777,61 @@
       $('mpErr').textContent = t('memberPwdCryptoUnsupported');
       return;
     }
-    var vault = readMemberVault();
-    if (vault.state === 'corrupt') {
-      $('mpErr').textContent = t('memberPwdVaultCorrupt');
-      return;
-    }
-    var wasSet = vault.state === 'ok';
-    if (wasSet && (!oldPwd || !oldPwd.trim())) {
-      $('mpErr').textContent = t('memberPwdOldRequired');
-      return;
-    }
     var btn = $('mpSave');
     if (btn.disabled) return;
     btn.disabled = true;
-    var prep;
-    if (wasSet) {
-      // 改密只重包同一把私钥：旧密码必须能解开本机信封；优先使用本次输入的新密码加密
-      prep = MC.decrypt(vault.envelope, oldPwd).then(function (payload) {
-        if (!MC.validatePayload(payload)) throw { userMsg: 'memberPwdVaultCorrupt' };
+
+    function showError(e) {
+      $('mpPwd').value = '';
+      if ($('mpOldPwd')) $('mpOldPwd').value = '';
+      var msg = e && e.userMsg ? t(e.userMsg)
+        : (e && e.code === 'UNSUPPORTED' ? t('memberPwdCryptoUnsupported') : t('memberPwdSaveFail'));
+      $('mpErr').textContent = msg;
+    }
+
+    fetchMemberVaultBackup().then(function (srv) {
+      if (srv.unauthorized) throw { userMsg: 'exportPwdUnauthorized' };
+      if (srv.err) throw { userMsg: 'memberPwdNetError' };
+      var serverBackup = srv.backup || null;
+      var serverPublicKey = srv.publicKey || '';
+      var vault = readMemberVault();
+      var hasLocal = vault.state === 'ok';
+      var needOld = !!serverBackup || hasLocal;
+      if (needOld && (!oldPwd || !oldPwd.trim())) throw { userMsg: 'memberPwdOldRequired' };
+
+      if (!serverBackup && !hasLocal) {
+        if (vault.state === 'corrupt') throw { userMsg: 'memberPwdVaultCorrupt' };
+        if (serverPublicKey) throw { userMsg: 'memberPwdKeyConflict' };
+        // 首次设置：本地生成 RSA 密钥对，密码只用于加密私钥；服务端只收公钥 + 加密备份
+        return generateMemberKeyPair().then(function (keys) {
+          return MC.encrypt(newPwd, keys).then(function (env) {
+            return MC.decrypt(env, newPwd).then(function (again) {
+              if (!again || again.privateKey !== keys.privateKey || again.publicKey !== keys.publicKey) {
+                throw { userMsg: 'memberPwdSaveFail' };
+              }
+              return { env: env, publicKey: keys.publicKey, wasSet: false };
+            });
+          });
+        }, function () {
+          throw { userMsg: 'memberPwdCryptoUnsupported' };
+        });
+      }
+
+      // 已存在密钥：用当前密码解开服务端备份（无备份时用本机 v2 缓存），换新密码重新包裹同一把私钥
+      var source = serverBackup || vault.envelope;
+      return MC.decrypt(source, oldPwd).then(function (payload) {
+        if (!payload || typeof payload.privateKey !== 'string' || !payload.privateKey
+          || typeof payload.publicKey !== 'string' || !payload.publicKey) {
+          throw { userMsg: 'memberPwdVaultCorrupt' };
+        }
+        if (serverPublicKey && payload.publicKey !== serverPublicKey) {
+          throw { userMsg: 'memberPwdKeyConflict' };
+        }
         return MC.encrypt(newPwd, {
           privateKey: payload.privateKey, publicKey: payload.publicKey
         }).then(function (env) {
           return MC.decrypt(env, newPwd).then(function (again) {
-            if (!MC.validatePayload(again)
+            if (!again
               || again.privateKey !== payload.privateKey
               || again.publicKey !== payload.publicKey) {
               throw { userMsg: 'memberPwdSaveFail' };
@@ -733,33 +841,16 @@
         });
       }, function (e) {
         if (e && e.code === 'INVALID_DATA') throw { userMsg: 'memberPwdVaultCorrupt' };
+        if (e && e.code === 'UNSUPPORTED') throw { userMsg: 'memberPwdCryptoUnsupported' };
         throw { userMsg: 'memberPwdOldWrong' };
       });
-    } else {
-      // 首次设置：本地生成 RSA 密钥对，密码只用于加密私钥；服务端只收公钥
-      prep = generateMemberKeyPair().then(function (keys) {
-        return MC.encrypt(newPwd, keys).then(function (env) {
-          return MC.decrypt(env, newPwd).then(function (again) {
-            if (!MC.validatePayload(again)
-              || again.privateKey !== keys.privateKey
-              || again.publicKey !== keys.publicKey) {
-              throw { userMsg: 'memberPwdSaveFail' };
-            }
-            return { env: env, publicKey: keys.publicKey, wasSet: false };
-          });
-        });
-      }, function () {
-        throw { userMsg: 'memberPwdCryptoUnsupported' };
-      });
-    }
-    prep.then(function (prepared) {
+    }).then(function (prepared) {
       return putJson('/api/member-vault/key', {
-        token: token, publicKey: prepared.publicKey
+        token: token, publicKey: prepared.publicKey, backup: prepared.env
       }).then(function (d) {
         if (!d || !d.ok) {
           if (d && d.code === 'unauthorized') { setTimeout(forceLogout, 0); throw { userMsg: 'exportPwdUnauthorized' }; }
           if (d && d.code === 'public_key_mismatch') throw { userMsg: 'memberPwdKeyConflict' };
-          if (d && d.code === 'invalid_public_key') throw { userMsg: 'memberPwdSaveFail' };
           throw { userMsg: 'memberPwdSaveFail' };
         }
         return prepared;
@@ -772,16 +863,13 @@
       } catch (e) {
         throw { userMsg: 'memberPwdSaveFail' };
       }
+      memberVaultServer = { loaded: true, publicKey: prepared.publicKey, backup: prepared.env };
       $('mpPwd').value = '';
       if ($('mpOldPwd')) $('mpOldPwd').value = '';
       renderMemberPwdStatus();
       toast(t(prepared.wasSet ? 'memberPwdReplaced' : 'memberPwdSaveOk'), 'ok');
     }).catch(function (e) {
-      $('mpPwd').value = '';
-      if ($('mpOldPwd')) $('mpOldPwd').value = '';
-      var msg = e && e.userMsg ? t(e.userMsg)
-        : (e && e.code === 'UNSUPPORTED' ? t('memberPwdCryptoUnsupported') : t('memberPwdSaveFail'));
-      $('mpErr').textContent = msg;
+      showError(e);
     }).then(function () { btn.disabled = false; }, function () { btn.disabled = false; });
   });
 

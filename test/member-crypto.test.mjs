@@ -5,7 +5,8 @@
  *   - 服务端只持盲索引 pepper 与 RSA 公钥，**没有任何解密能力**；
  *   - 密文 `midp:v1:<ref>:<mask>:<wrappedDEK>:<iv>:<ct>:<tag>` 由随机 DEK（AES-256-GCM，
  *     AAD 绑定 ref）加密会员号、RSA-OAEP-SHA256 公钥包裹 DEK 生成；
- *   - 私钥只在管理员浏览器生成并由「会员号加密密码」派生密钥加密保存，不上送服务器；
+ *   - 私钥只在管理员浏览器生成，由「会员号加密密码」经 Argon2id 派生密钥加密成备份后上传；
+ *     服务端只保存这份密文备份，拿不到密码也解不开；任意浏览器输入正确密码可解出同一把私钥；
  *   - 读取路径只解析密文结构/标签，不接受的输入一律报错，不做明文降级。
  *
  *   A. lib/member-id.js 纯函数行为（不需要数据库、不起服务）
@@ -15,12 +16,16 @@
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
+import { createRequire } from 'node:module';
 
 import {
   resetSchema, startServer, makeClient, withDb, databaseUrl,
   login, unlock, scan, predict, summary, exportCsv, toTable,
-  memberRef, memberMaskedId, openMember, MEMBER_ENV
+  memberRef, memberMaskedId, openMember, MEMBER_ENV, MEMBER_VAULT_PRIVATE_KEY
 } from './helpers.mjs';
+
+const require = createRequire(import.meta.url);
+const MC = require('../public/shared/member-vault-crypto.js');
 
 const lib = await import('../lib/member-id.js');
 const { createCodec, KeyConfigError, normalizePublicKey } = lib;
@@ -363,6 +368,9 @@ describe('会员号加密：落库与出网', () => {
     assert.equal(st.body.initialized, true);
     assert.equal(st.body.publicKeyBits, 2048);
     assert.equal(st.body.scheme, 'midp');
+    assert.equal(st.body.backupAvailable, false, '上传备份前应显示无备份');
+    assert.equal(st.body.backupKdf, 'ARGON2ID');
+    assert.deepEqual(st.body.backupParams, { mem: 65536, iter: 3, par: 1 });
 
     const anon = await api.get('/api/member-vault/status');
     assert.equal(anon.status, 401);
@@ -424,6 +432,95 @@ describe('会员号加密：落库与出网', () => {
     assert.ok(!JSON.stringify(s.body).includes(A), '错误响应里也不能带出原文');
   });
 
+  it('私钥备份：上传后任意浏览器可用密码解出私钥并还原 CSV 密文', async () => {
+    const pass = 'Cross-Browser-Pass-2026!';
+    const payload = { privateKey: MEMBER_VAULT_PRIVATE_KEY, publicKey: MEMBER_ENV.MEMBER_VAULT_PUBLIC_KEY };
+    const backup = await MC.encrypt(pass, payload);
+    assert.equal(backup.kdf, 'ARGON2ID');
+    assert.equal(backup.v, 2);
+
+    // 公钥 + 加密私钥备份一起上传
+    const put = await api.put('/api/member-vault/key', { token, publicKey: payload.publicKey, backup });
+    assert.equal(put.status, 200, JSON.stringify(put.body));
+    assert.equal(put.body.backupSaved, true);
+
+    const st = await api.get('/api/member-vault/status?token=' + encodeURIComponent(token));
+    assert.equal(st.status, 200);
+    assert.equal(st.body.backupAvailable, true);
+
+    // 服务端返回的备份：只有密文信封，没有密码/私钥明文
+    const gb = await api.get('/api/member-vault/key-backup?token=' + encodeURIComponent(token));
+    assert.equal(gb.status, 200, JSON.stringify(gb.body));
+    assert.equal(gb.body.publicKey, payload.publicKey);
+    assert.deepEqual(gb.body.backup, backup);
+    const raw = JSON.stringify(gb.body);
+    assert.ok(!raw.includes(pass), '响应里不能出现密码');
+    assert.ok(!raw.includes(MEMBER_VAULT_PRIVATE_KEY), '响应里不能出现私钥明文');
+    assert.ok(!raw.includes('PRIVATE KEY'));
+
+    // 模拟另一台浏览器：没有任何本机状态，仅凭密码解出同一把私钥
+    const got = await MC.decrypt(gb.body.backup, pass);
+    assert.equal(got.privateKey, MEMBER_VAULT_PRIVATE_KEY);
+    assert.equal(got.publicKey, payload.publicKey);
+    await assert.rejects(() => MC.decrypt(gb.body.backup, 'WrongPass!'), (e) => e.code === 'DECRYPT_FAILED');
+
+    // 用跨浏览器解出的私钥解密服务端 CSV 的 midp:v1 密文
+    const csv = await exportCsv(api, token, { level: 'detail' });
+    assert.equal(csv.status, 200);
+    const table = toTable(csv.text);
+    const tokens = table.records.map((r) => r['会员号密文']).filter(Boolean);
+    const plains = await MC.decryptMemberTokens(got.privateKey, tokens);
+    for (const plain of [A, B, C]) assert.ok(plains.includes(plain), '跨浏览器解出：' + plain);
+
+    // 落库只有密文备份
+    const row = await withDb(async (c) => {
+      const q = await c.query("SELECT value FROM app_config WHERE key = 'member_vault_key_backup'");
+      return q.rows[0] && q.rows[0].value;
+    });
+    assert.ok(row, '备份必须落库');
+    assert.equal(row, JSON.stringify(backup));
+    assert.ok(!row.includes('PRIVATE KEY') && !row.includes(MEMBER_VAULT_PRIVATE_KEY));
+
+    // 拒绝私钥明文字段、未知字段与弱化 KDF 参数的备份
+    const extraKey = await api.put('/api/member-vault/key-backup', {
+      token, backup: { ...backup, privateKey: MEMBER_VAULT_PRIVATE_KEY }
+    });
+    assert.equal(extraKey.status, 400);
+    assert.equal(extraKey.body.code, 'invalid_backup');
+    const extraField = await api.put('/api/member-vault/key-backup', { token, backup, password: pass });
+    assert.equal(extraField.status, 400);
+    assert.equal(extraField.body.code, 'forbidden_field');
+    for (const bad of [
+      { ...backup, mem: 19456 }, { ...backup, iter: 2 }, { ...backup, par: 2 },
+      { ...backup, v: 1 }, { ...backup, salt: 'x' }, { ...backup, kdf: 'PBKDF2-SHA256' }
+    ]) {
+      const r = await api.put('/api/member-vault/key-backup', { token, backup: bad });
+      assert.equal(r.status, 400, JSON.stringify(r.body));
+      assert.equal(r.body.code, 'invalid_backup');
+    }
+  });
+
+  it('改密：重包同一把私钥覆盖备份，旧密码失效、新密码可解，密文不变', async () => {
+    const oldPass = 'Cross-Browser-Pass-2026!';
+    const newPass = 'Cross-Browser-Pass-2026-New!';
+    const gb = await api.get('/api/member-vault/key-backup?token=' + encodeURIComponent(token));
+    const oldBackup = gb.body.backup;
+    const oldPayload = await MC.decrypt(oldBackup, oldPass);
+    const newBackup = await MC.encrypt(newPass, {
+      privateKey: oldPayload.privateKey, publicKey: oldPayload.publicKey
+    });
+    assert.notEqual(newBackup.salt, oldBackup.salt);
+
+    const put = await api.put('/api/member-vault/key-backup', { token, backup: newBackup });
+    assert.equal(put.status, 200, JSON.stringify(put.body));
+    const gb2 = await api.get('/api/member-vault/key-backup?token=' + encodeURIComponent(token));
+    assert.deepEqual(gb2.body.backup, newBackup);
+    await assert.rejects(() => MC.decrypt(gb2.body.backup, oldPass), (e) => e.code === 'DECRYPT_FAILED');
+    const newPayload = await MC.decrypt(gb2.body.backup, newPass);
+    assert.equal(newPayload.privateKey, oldPayload.privateKey, '改密只重包同一把私钥');
+    assert.equal(newPayload.publicKey, oldPayload.publicKey);
+  });
+
   it('CSV 导出遇到密文与 ref 不一致必须拒绝（不导出未知密文）', async () => {
     // 临时停用 append-only 触发器制造一行坏密文：导出必须整体 500 拒绝，而不是把坏令牌写给用户。
     await withDb(async (c) => {
@@ -448,7 +545,7 @@ describe('会员号加密：落库与出网', () => {
 
 /* ---------------- C. 冷启动无公钥：拒绝写入，直到浏览器上传公钥 ---------------- */
 
-describe('会员号加密：无公钥冷启动与上传公钥', () => {
+describe('会员号加密：无公钥冷启动与上传公钥/备份', () => {
   let srv;
   let c;
   let tk;
@@ -480,6 +577,7 @@ describe('会员号加密：无公钥冷启动与上传公钥', () => {
     assert.equal(st.status, 200);
     assert.equal(st.body.initialized, false);
     assert.equal(st.body.publicKeyBits, 0);
+    assert.equal(st.body.backupAvailable, false);
 
     const r = await scan(c, ssid, sut, 'NO-KEY-001');
     assert.equal(r.status, 503, JSON.stringify(r.body));
@@ -488,12 +586,18 @@ describe('会员号加密：无公钥冷启动与上传公钥', () => {
     assert.equal(rows, 0, '未初始化时不得写入任何玩家行（更不能存明文）');
   });
 
-  it('浏览器上传公钥后才允许扫码，且服务端仍无法解密', async () => {
-    // 管理员浏览器里本地生成的 RSA 密钥对：只传公钥
+  it('浏览器上传公钥与加密私钥备份后才允许扫码，且服务端仍无法解密', async () => {
+    // 管理员浏览器里本地生成的 RSA 密钥对：公钥 + Argon2id 加密的私钥备份
     const browser = genRsa();
-    const put = await c.put('/api/member-vault/key', { token: tk, publicKey: browser.publicKeyB64 });
+    const browserPrivateB64 = browser.privateKey.export({ type: 'pkcs8', format: 'der' }).toString('base64');
+    const pass = 'NoKey-Pass-2026!';
+    const backup = await MC.encrypt(pass, { privateKey: browserPrivateB64, publicKey: browser.publicKeyB64 });
+    const put = await c.put('/api/member-vault/key', {
+      token: tk, publicKey: browser.publicKeyB64, backup
+    });
     assert.equal(put.status, 200, JSON.stringify(put.body));
     assert.equal(put.body.initialized, true);
+    assert.equal(put.body.backupSaved, true);
 
     const r = await scan(c, ssid, sut, 'AFTER-KEY-001');
     assert.equal(r.status, 200, JSON.stringify(r.body));
@@ -507,12 +611,25 @@ describe('会员号加密：无公钥冷启动与上传公钥', () => {
     assert.ok(!enc.includes('AFTER-KEY-001'));
     assert.equal(decryptToken(enc, browser.privateKey), 'AFTER-KEY-001', '只有浏览器私钥能解');
 
-    // 库里只有公钥
-    const stored = await withDb(async (db) => {
-      const q = await db.query("SELECT value FROM app_config WHERE key = 'member_vault_public_key'");
-      return q.rows[0] && q.rows[0].value;
+    // 库里只有公钥 + 加密私钥备份密文，没有私钥明文
+    const storedRows = await withDb(async (db) => {
+      const q = await db.query("SELECT key, value FROM app_config WHERE key IN ('member_vault_public_key', 'member_vault_key_backup') ORDER BY key");
+      return q.rows;
     });
-    assert.equal(stored, browser.publicKeyB64);
+    assert.deepEqual(storedRows.map((r) => r.key), ['member_vault_key_backup', 'member_vault_public_key']);
+    assert.equal(storedRows[1].value, browser.publicKeyB64);
+    assert.equal(storedRows[0].value, JSON.stringify(backup));
+    const storedRaw = JSON.stringify(storedRows);
+    assert.ok(!storedRaw.includes(browserPrivateB64));
+    assert.ok(!storedRaw.includes(pass));
+
+    // 模拟另一台浏览器：只凭密码解出私钥，再解密库中密文
+    const gb = await c.get('/api/member-vault/key-backup?token=' + encodeURIComponent(tk));
+    assert.equal(gb.status, 200);
+    const unlocked = await MC.decrypt(gb.body.backup, pass);
+    assert.equal(unlocked.privateKey, browserPrivateB64);
+    assert.equal(decryptToken(enc, browser.privateKey), 'AFTER-KEY-001');
+    assert.deepEqual(await MC.decryptMemberTokens(unlocked.privateKey, [enc]), ['AFTER-KEY-001']);
 
     // 再换一把公钥必须冲突
     const other = genRsa();

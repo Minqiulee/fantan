@@ -1309,6 +1309,37 @@ async function loadMemberVaultPublicKey() {
   }
 }
 
+/* ---------------- 会员号私钥备份（服务端只存密码包裹的密文，无私钥明文） ---------------- */
+const MEMBER_VAULT_BACKUP_ALLOWED = new Set(['v', 'alg', 'kdf', 'mem', 'iter', 'par', 'salt', 'iv', 'ct']);
+
+function isStrictB64url(s, minLen, maxLen) {
+  if (typeof s !== 'string' || s.length < minLen || s.length > maxLen) return false;
+  if (!/^[A-Za-z0-9_-]+$/.test(s)) return false;
+  try {
+    return Buffer.from(s, 'base64url').toString('base64url') === s;
+  } catch (e) { return false; }
+}
+
+/**
+ * 校验客户端上传的「密码包裹私钥备份」信封结构。
+ * 服务端只校验 KDF 参数/编码/长度，拿不到密码也解不开密文；
+ * 明确拒绝 password / privateKey 等明文字段，备份里只能有这 9 个公开字段。
+ */
+function validateMemberVaultBackup(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false;
+  const keys = Object.keys(raw);
+  if (keys.length !== MEMBER_VAULT_BACKUP_ALLOWED.size) return false;
+  for (const k of keys) if (!MEMBER_VAULT_BACKUP_ALLOWED.has(k)) return false;
+  if (raw.v !== 2 || raw.alg !== 'AES-256-GCM' || raw.kdf !== 'ARGON2ID') return false;
+  if (raw.mem !== 65536 || raw.iter !== 3 || raw.par !== 1) return false;
+  if (!isStrictB64url(raw.salt, 22, 22) || !isStrictB64url(raw.iv, 16, 16)) return false;
+  if (!isStrictB64url(raw.ct, 23, 32768)) return false;
+  if (Buffer.from(raw.salt, 'base64url').length !== 16) return false;
+  if (Buffer.from(raw.iv, 'base64url').length !== 12) return false;
+  const ct = Buffer.from(raw.ct, 'base64url');
+  return ct.length >= 17 && ct.length <= 16384;
+}
+
 /** 读取（首次则生成）绑定令牌签名密钥，存 app_config，重启后复用。 */
 async function loadBindSecret() {
   let v = await db.getConfig('player_bind_secret');
@@ -3274,43 +3305,95 @@ async function handleApi(req, res, url) {
    * 两个接口分开只是为了让管理界面按区块编辑，落库永远是一整套快照：
    * 改四档时特殊数字沿用当前最新版（反之亦然），不会把另一块清空。 */
 
-  /* ---------------- 会员号公钥登记（仅管理员） ----------------
+  /* ---------------- 会员号公钥登记 + 加密私钥备份（仅管理员） ----------------
    * 管理员浏览器在设置「会员号加密密码」时本地生成 RSA 密钥对：
    *   - 公钥（非机密）上传到这里，服务端只保存公钥并向 /api/scan 提供加密能力；
-   *   - 私钥用密码经 PBKDF2 派生的密钥加密后只存浏览器本机，绝不上送。
-   * 接口明确拒绝任何 password / privateKey / key 等字段，服务端不接收、不存储密码或私钥。
-   * 公钥一经写入不可覆盖为另一把（否则历史密文永久打不开）；重复上传同一把幂等。 */
+   *   - 私钥用密码经 Argon2id 派生的密钥加密成「私钥备份」信封后上传；
+   *     服务端只保存这份密文，没有密码、没有派生密钥，无法直接解出私钥。
+   * 任意管理员浏览器输入正确密码可解出同一把私钥，从而解密 midp:v1 密文。
+   * 接口明确拒绝任何 password / privateKey / secret 等字段；公钥一经写入不可替换。 */
   if (req.method === 'GET' && url.pathname === '/api/member-vault/status') {
     const admin = await requireAdmin(url.searchParams.get('token') || '');
     if (!admin) return json(res, 401, { ok: false, code: 'unauthorized' });
     const mid = memberId.describe();
+    const storedPub = await db.getConfig('member_vault_public_key');
+    const backupRaw = await db.getConfig('member_vault_key_backup');
     return json(res, 200, {
       ok: true,
-      initialized: mid.publicKeyConfigured,
+      initialized: mid.publicKeyConfigured || !!storedPub,
+      backupAvailable: !!backupRaw,
       publicKeyBits: mid.publicKeyBits,
       scheme: mid.scheme,
-      version: mid.version
+      version: mid.version,
+      backupKdf: 'ARGON2ID',
+      backupParams: { mem: 65536, iter: 3, par: 1 }
     });
+  }
+
+  if (req.method === 'GET' && url.pathname === '/api/member-vault/key-backup') {
+    const admin = await requireAdmin(url.searchParams.get('token') || '');
+    if (!admin) return json(res, 401, { ok: false, code: 'unauthorized' });
+    const mid = memberId.describe();
+    const storedPub = await db.getConfig('member_vault_public_key');
+    const raw = await db.getConfig('member_vault_key_backup');
+    let backup = null;
+    if (raw) {
+      try { backup = JSON.parse(raw); } catch (e) { backup = null; }
+      if (!validateMemberVaultBackup(backup)) {
+        return json(res, 500, { ok: false, code: 'member_vault_backup_corrupt' });
+      }
+    }
+    const pub = memberId.hasPublicKey() ? memberId.publicKey() : (storedPub || null);
+    return json(res, 200, {
+      ok: true,
+      initialized: mid.publicKeyConfigured || !!storedPub,
+      publicKey: pub,
+      backup
+    });
+  }
+
+  if (req.method === 'PUT' && url.pathname === '/api/member-vault/key-backup') {
+    const body = await readBody(req);
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      return json(res, 400, { ok: false, code: 'bad_request' });
+    }
+    const admin = await requireAdmin(body.token);
+    if (!admin) return json(res, 401, { ok: false, code: 'unauthorized' });
+    const allowed = new Set(['token', 'backup']);
+    for (const k of Object.keys(body)) {
+      if (!allowed.has(k)) return json(res, 400, { ok: false, code: 'forbidden_field', field: k });
+    }
+    if (!validateMemberVaultBackup(body.backup)) {
+      return json(res, 400, { ok: false, code: 'invalid_backup' });
+    }
+    if (!memberId.hasPublicKey()) {
+      return json(res, 409, { ok: false, code: 'member_vault_not_initialized' });
+    }
+    await db.setConfig('member_vault_key_backup', JSON.stringify(body.backup));
+    await audit(req, admin, 'member_vault_backup', { target: 'key_backup' });
+    return json(res, 200, { ok: true, backupAvailable: true });
   }
 
   if (req.method === 'PUT' && url.pathname === '/api/member-vault/key') {
     const body = await readBody(req);
-    if (!body) return json(res, 400, { ok: false, code: 'bad_request' });
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      return json(res, 400, { ok: false, code: 'bad_request' });
+    }
     const admin = await requireAdmin(body.token);
     if (!admin) return json(res, 401, { ok: false, code: 'unauthorized' });
-    const allowed = new Set(['token', 'publicKey']);
+    const allowed = new Set(['token', 'publicKey', 'backup']);
     for (const k of Object.keys(body)) {
-      if (!allowed.has(k)) {
-        if (/pass|secret|private|key|kek|dek|verif/i.test(k)) {
-          return json(res, 400, { ok: false, code: 'forbidden_field', field: k });
-        }
-      }
+      if (!allowed.has(k)) return json(res, 400, { ok: false, code: 'forbidden_field', field: k });
     }
     let pub;
     try {
       pub = memberId.normalizePublicKey(body.publicKey);
     } catch (e) {
       return json(res, 400, { ok: false, code: 'invalid_public_key' });
+    }
+    const hasBackup = Object.prototype.hasOwnProperty.call(body, 'backup');
+    if (hasBackup && !validateMemberVaultBackup(body.backup)) {
+      return json(res, 400, { ok: false, code: 'invalid_backup' });
     }
     const envKey = memberId.publicKey();
     if (envKey && envKey !== pub) {
@@ -3327,10 +3410,15 @@ async function handleApi(req, res, url) {
       }
     }
     if (!memberId.hasPublicKey()) memberId.setPublicKey(pub);
-    await audit(req, admin, 'member_vault_key', { target: 'public_key' });
+    if (hasBackup) {
+      await db.setConfig('member_vault_key_backup', JSON.stringify(body.backup));
+    }
+    await audit(req, admin, hasBackup ? 'member_vault_key_with_backup' : 'member_vault_key', {
+      target: 'public_key', backup: hasBackup
+    });
     const mid = memberId.describe();
     return json(res, 200, {
-      ok: true, initialized: true, publicKeyBits: mid.publicKeyBits
+      ok: true, initialized: true, publicKeyBits: mid.publicKeyBits, backupSaved: hasBackup
     });
   }
 
