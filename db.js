@@ -23,10 +23,12 @@
  *    - `player.id` / `identity.id` / `round_archive_entry.member_id` 存的是**盲索引**
  *      ref = HMAC-SHA256(pepper, 会员号) 前 128 位（形如 m_3f2a…），确定性、不可逆，
  *      因此仍然可以当主键、仍然保证「同一个人重复扫码幂等」
- *    - 明文放在同表的 `member_enc` 列，信封加密（AES-256-GCM，DEK 由 RSA 密钥包裹），
- *      密文自带版本号 `mid:v1:…`，解密时按版本取密钥（见 lib/member-id.js）
+ *    - 明文放在同表的 `member_enc` 列，公钥混合加密（`midp:v1:…`：随机 DEK 用
+ *      AES-256-GCM 加密会员号，DEK 由管理员浏览器生成的 RSA 公钥包裹）；
+ *      **服务端只保存公钥、没有私钥**，无法解密（见 lib/member-id.js）
  *    - **每一行都有密文**：不存在「无密文的明文行」，读库时缺密文直接报错（拒绝降级）
- *    - 轮换期不同版本密文共存是正常状态，按密文前缀挑密钥，与「是否为历史数据」无关
+ *    - 私钥明文只在管理员浏览器；密码经 Argon2id 加密成备份密文存 app_config，
+ *      服务端只持密文备份，没有密码解不开
  *
  * 表结构由 initDb() 建出，CREATE ... IF NOT EXISTS 保证可反复执行；
  * 结构以这里的定义为准——本层不做任何回填或迁移。
@@ -237,7 +239,7 @@ async function initArchiveTables(p) {
     CREATE TABLE IF NOT EXISTS round_archive_entry (
       archive_id    BIGINT  NOT NULL REFERENCES round_archive (archive_id), -- 所属轮次（不级联删除：归档行永不被删）
       member_id     TEXT    NOT NULL,   -- 会员号盲索引 ref（m_…）；历史归档行为明文原文
-      member_enc    TEXT,               -- 会员号密文（mid:v1:…）；历史归档行为 NULL，不回填
+      member_enc    TEXT,               -- 会员号密文（midp:v1:…，公钥加密、服务端不可解）；历史归档行为 NULL，不回填
       odd_even      TEXT,               -- 预测单双（null = 未选这一项或未提交）
       number        INTEGER,            -- 预测数字（null = 未选这一项或未提交）
       submitted     BOOLEAN NOT NULL DEFAULT FALSE, -- 是否提交过预测（部分提交也算）
@@ -409,7 +411,7 @@ async function initDbUnlocked(p) {
       seat_no    INTEGER NOT NULL,          -- 席位号（取自席位清单，稳定不重排）
       device_id  TEXT,                      -- 绑定设备（null = 空席位）
       member_id  TEXT,                      -- 本轮该席位的会员 ref（null = 本轮未登记）
-      member_enc TEXT,                      -- 会员号密文（与 player.member_enc 同格式）
+      member_enc TEXT,                      -- 会员号密文（midp:v1:…，与 player.member_enc 同格式）
       bound_at   BIGINT,                    -- 设备绑定时间戳（毫秒）
       PRIMARY KEY (session_id, seat_no)
     );
@@ -442,7 +444,7 @@ async function initDbUnlocked(p) {
     CREATE TABLE IF NOT EXISTS player (
       session_id    TEXT NOT NULL,          -- 所属场次
       id            TEXT NOT NULL,          -- 会员号盲索引 ref（m_…）
-      member_enc    TEXT,                   -- 会员号密文（mid:v<n>:…，按前缀挑密钥）
+      member_enc    TEXT,                   -- 会员号密文（midp:v1:…，公钥加密、服务端不可解）
       round         INTEGER NOT NULL,       -- 场次内所属轮次
       seat_no       INTEGER,                -- 本轮登记的席位号（null = 席位化之前的历史行）
       odd_even      TEXT,                   -- 预测单/双（null = 未选或未提交）
@@ -671,8 +673,8 @@ function rowToSession(r) {
     };
   }
   for (const p of r.players || []) {
-    // 会员号在这里完成「密文 → ref + 脱敏 ID」的转换：内存、接口、页面都只见到这三样，
-    // 明文只在解密的那一瞬间存在。缺密文的行 decodeRow 直接抛错，不做任何降级。
+    // 只解析密文结构里的 ref + 脱敏 ID，不解密（服务端没有私钥）；
+    // 缺密文/格式异常/ref 错配由 decodeRow 直接抛错，不做任何降级。
     const mid = memberId.decodeRow(p.id, p.enc);
     s.players[mid.id] = {
       id: mid.id,
@@ -1350,6 +1352,16 @@ async function getConfig(key) {
   return r.rows.length ? r.rows[0].value : null;
 }
 
+/** 写入配置项（存在则覆盖）；只用于非机密公共配置（如会员号加密公钥）。 */
+async function setConfig(key, value) {
+  await getPool().query(
+    `INSERT INTO app_config (key, value, updated_at) VALUES ($1, $2, $3)
+     ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at`,
+    [key, value, Date.now()]
+  );
+  return value;
+}
+
 /**
  * 只在键不存在时写入，返回最终生效的值（已存在则原样读回）。
  *
@@ -1851,41 +1863,49 @@ async function archiveSummary(from, to) {
   };
 }
 
-/** 轮次级明细：一轮一行（含 0 人轮次）。用于核对「当天到底开了几轮」。 */
-async function archiveRoundRows(from, to, sessionId) {
-  const p = getPool();
-  const params = [from, to];
-  let sql = `
-    SELECT session_id, session_name, session_seq, round, number, odd_even,
-           locked_at, archived_at, player_count, submitted_count, locked_by, rule_version
-      FROM round_archive
-     WHERE locked_at >= $1 AND locked_at < $2`;
-  if (sessionId) { params.push(sessionId); sql += ` AND session_id = $${params.length}`; }
-  sql += ' ORDER BY locked_at ASC, session_id ASC, round ASC';
-  const res = await p.query(sql, params);
-  return res.rows;
-}
-
 /**
  * 逐人逐轮明细：一人一轮一行，跨场次全部返回。
  * 排序按「会员号 → 锁定时间」：同一玩家的跨场记录连续排列，方便逐人核对；
  * 但**不做任何合并或汇总**——每行就是一次猜测及其与实际开奖结果的匹配情况。
+ * sessionIds 为空数组/undefined 表示不按场次筛选；传数组时按 session_id ANY 过滤（多选）。
+ * 一并 JOIN 该轮绑定的规则版本（奖品四档 + 特殊数字），供导出计算奖品与特殊数字命中。
  */
-async function archiveEntryRows(from, to, sessionId) {
+async function archiveEntryRows(from, to, sessionIds) {
   const p = getPool();
   const params = [from, to];
   let sql = `
     SELECT a.session_id, a.session_name, a.session_seq, a.round, a.number AS drawn_number,
            a.odd_even AS drawn_odd_even, a.locked_at, a.archived_at, a.locked_by, a.rule_version,
+           rv.prizes AS rule_prizes, rv.bonus AS rule_bonus,
            e.member_id, e.member_enc, e.odd_even, e.number, e.submitted, e.odd_even_hit, e.number_hit,
            e.registered_at, e.submitted_at
       FROM round_archive a
       JOIN round_archive_entry e ON e.archive_id = a.archive_id
+      LEFT JOIN rule_version rv ON rv.version = a.rule_version
      WHERE a.locked_at >= $1 AND a.locked_at < $2`;
-  if (sessionId) { params.push(sessionId); sql += ` AND a.session_id = $${params.length}`; }
+  const sids = Array.isArray(sessionIds)
+    ? sessionIds
+    : (sessionIds ? [sessionIds] : []);
+  if (sids.length) {
+    params.push(sids);
+    sql += ` AND a.session_id = ANY($${params.length}::text[])`;
+  }
   sql += ' ORDER BY e.member_id ASC, a.locked_at ASC, a.session_id ASC, a.round ASC, e.registered_at ASC';
   const res = await p.query(sql, params);
   return res.rows;
+}
+
+/** 导出文件名用：按场次 id 取显示序号。查不到的历史场次由调用方用 id 兜底。 */
+async function sessionSeqsByIds(sessionIds) {
+  const ids = Array.isArray(sessionIds) ? sessionIds : [];
+  if (!ids.length) return {};
+  const r = await getPool().query(
+    'SELECT session_id, seq FROM game_session WHERE session_id = ANY($1::text[])',
+    [ids]
+  );
+  const out = {};
+  for (const row of r.rows) out[row.session_id] = Number(row.seq);
+  return out;
 }
 
 module.exports = {
@@ -1948,6 +1968,7 @@ module.exports = {
 
   // 配置
   getConfig,
+  setConfig,
   insertConfigIfAbsent,
 
   // 规则版本（奖品四档 + 特殊数字，按场次锁定）
@@ -1959,6 +1980,6 @@ module.exports = {
   // 归档读取
   archiveExists,
   archiveSummary,
-  archiveRoundRows,
-  archiveEntryRows
+  archiveEntryRows,
+  sessionSeqsByIds
 };

@@ -20,7 +20,7 @@ import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   startServer, makeClient, login, unlock, scan, resetSchema, databaseUrl,
-  startRound, resetRound, memberRef, exportCsv, toTable, ADMIN_PASSWORD, PLAYER_PASSWORD
+  startRound, resetRound, memberRef, exportCsv, toTable, rowOf, ADMIN_PASSWORD, PLAYER_PASSWORD
 } from './helpers.mjs';
 
 const WINDOW_MS = 1500;
@@ -257,9 +257,9 @@ test('开奖：超时关闭的人记未参赛，不计入已提交', async () =>
 
   const csv = await exportCsv(api, token, { level: 'detail' });
   const t = toTable(csv.text);
-  const b4 = t.records.find((r) => r['会员号'] === memberRef('B4'));
+  const b4 = rowOf(t, memberRef('B4'));
   assert.ok(b4, 'CSV 应有 B4 的明细（人还在场）');
-  assert.equal(b4['是否提交'], '是', '补偿提交过的人算参赛');
+  assert.notEqual(b4['单双命中'], '未提交', '补偿提交过的人算参赛');
   assert.equal(b4['预测数字'], '7');
 
   const locked = await state('B4');
@@ -270,9 +270,9 @@ test('开奖：超时关闭的人记未参赛，不计入已提交', async () =>
   assert.equal(locked.body.me.betSettled, true);
 
   // 同一轮里那个什么都没选的人：人和明细都还在场，只是「未参赛」
-  const arch = t.records.find((r) => r['会员号'] === memberRef('B7'));
+  const arch = rowOf(t, memberRef('B7'));
   assert.ok(arch, 'CSV 应有 B7 的明细（超时不是离场）');
-  assert.equal(arch['是否提交'], '否', '超时未选 = 未参赛');
+  assert.equal(arch['单双命中'], '未提交', '超时未选 = 未参赛');
   assert.equal(arch['预测单双'], '');
 });
 
@@ -293,9 +293,9 @@ test('开奖判定逐项独立：没选的那一项按未中，另一项照常�
 
   const csv = await exportCsv(api, token, { level: 'detail' });
   const t = toTable(csv.text);
-  const row = t.records.find((r) => r['会员号'] === memberRef('B5'));
+  const row = rowOf(t, memberRef('B5'));
   assert.ok(row, 'CSV 应有 B5 的明细');
-  assert.equal(row['是否提交'], '是', '部分提交也算已提交');
+  assert.notEqual(row['单双命中'], '未提交', '部分提交也算已提交');
   assert.equal(row['预测单双'], '单');
   assert.equal(row['预测数字'], '', '没选的数字留空');
   assert.equal(row['单双命中'], '命中', '选对的单双照常判中');

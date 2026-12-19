@@ -567,7 +567,7 @@ body {
   padding: 0 clamp(16px, 2.6vw, 46px);
   font-size: clamp(12px, 1.5vh, 17px); color: var(--muted);
 }
-.bar-r { display: flex; align-items: center; gap: clamp(8px, 1vw, 16px); min-width: 0; flex: none; }
+.bar-r { display: flex; align-items: center; gap: clamp(8px, 1vw, 16px); min-width: 0; flex: none; margin-left: auto; }
 
 .conn { display: none; color: var(--bad); font-weight: 700; white-space: nowrap; }
 .conn.on { display: inline; }

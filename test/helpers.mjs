@@ -21,33 +21,30 @@ export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '
 const memberId = createRequire(import.meta.url)('../lib/member-id.js');
 
 /**
- * 会员号加密的测试密钥：每个测试进程自己生成一套（RSA 2048 够快，生产用 3072）。
- * 服务端缺密钥会拒绝启动，所以这套 env 必须注进 startServer。
+ * 会员号加密的测试密钥：每个测试进程自己生成一套 RSA-2048 密钥对。
+ * 服务端只拿到公钥（MEMBER_VAULT_PUBLIC_KEY），私钥仅留在测试进程内用于断言；
+ * 生产环境私钥只在管理员浏览器里生成并由「会员号加密密码」加密保存。
  * 生成后在同一进程内固定，`memberRef()` 才能和子进程里服务端算出的 ref 对上。
  */
 const MEMBER_KEY = (() => {
   const { publicKey, privateKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
-  const dek = crypto.randomBytes(32);
-  const wrapped = crypto.publicEncrypt(
-    { key: publicKey, padding: crypto.constants.RSA_PKCS1_OAEP_PADDING, oaepHash: 'sha256' },
-    dek
-  );
   return {
-    MEMBER_ID_KEY_VERSION: '1',
-    MEMBER_ID_KEY_1: wrapped.toString('base64'),
-    MEMBER_ID_KEY_1_PRIVATE: Buffer.from(
-      privateKey.export({ type: 'pkcs8', format: 'pem' }), 'utf8'
-    ).toString('base64'),
-    MEMBER_ID_PEPPER: crypto.randomBytes(32).toString('base64url')
+    env: {
+      MEMBER_VAULT_PUBLIC_KEY: publicKey.export({ type: 'spki', format: 'der' }).toString('base64'),
+      MEMBER_ID_PEPPER: crypto.randomBytes(32).toString('base64')
+    },
+    privateKeyB64: privateKey.export({ type: 'pkcs8', format: 'der' }).toString('base64')
   };
 })();
 
-/** 服务端启动时必须带上的密钥 env。测试里要断言「库里/接口里没有明文」也靠它。 */
-export const MEMBER_ENV = MEMBER_KEY;
+/** 服务端启动时必须带上的密钥 env（公钥 + 盲索引 pepper，无私钥）。 */
+export const MEMBER_ENV = MEMBER_KEY.env;
+/** 测试侧持有的私钥（PKCS8 base64），用于模拟管理员浏览器解密 midp:v1 令牌。 */
+export const MEMBER_VAULT_PRIVATE_KEY = MEMBER_KEY.privateKeyB64;
 
 /** 会员号 → 盲索引 ref（与 lib/member-id.js 同一算法，供断言用）。 */
 export function memberRef(plain) {
-  const h = crypto.createHmac('sha256', Buffer.from(MEMBER_KEY.MEMBER_ID_PEPPER, 'base64url'))
+  const h = crypto.createHmac('sha256', Buffer.from(MEMBER_KEY.env.MEMBER_ID_PEPPER, 'base64'))
     .update(plain, 'utf8').digest('hex');
   return 'm_' + h.slice(0, 32);
 }
@@ -58,17 +55,41 @@ export function memberMaskedId(plain) {
   return chars.length <= 3 ? '****' : '****' + chars.slice(-3).join('');
 }
 
-/**
- * 用测试密钥解开一条 `mid:v<n>:…` 密文，返回会员号原文。
- *
- * 与生产同一套 lib/member-id.js（createCodec 显式吃 env，不读 process.env），
- * 所以断言「导出里的密文能还原成原文」验证的是真实解密路径，不是另写一份解密。
- * 密钥版本必须在 MEMBER_KEY 里 —— 缺版本会抛 KeyConfigError，这里如实往外抛。
- */
-const CODEC = memberId.createCodec(MEMBER_KEY);
+const TEST_PRIVATE_KEY = crypto.createPrivateKey({
+  key: Buffer.from(MEMBER_KEY.privateKeyB64, 'base64'),
+  format: 'der', type: 'pkcs8'
+});
 
-export function openMember(enc) {
-  return CODEC.open(enc);
+/**
+ * 用测试私钥解开一条 `midp:v1:…` 令牌，返回会员号原文。
+ * 只用于验证「持私钥 + 令牌能还原原文」；服务端代码中不存在等价能力。
+ */
+export function openMember(token) {
+  if (token === '') return '';
+  if (typeof token !== 'string') throw new Error('非法会员号密文');
+  const parts = token.split(':');
+  if (parts.length !== 8 || parts[0] !== 'midp' || parts[1] !== 'v1') {
+    throw new Error('不是 midp:v1 令牌');
+  }
+  const [, , ref, maskB64, wrappedB64, ivB64, ctB64, tagB64] = parts;
+  const dek = crypto.privateDecrypt(
+    { key: TEST_PRIVATE_KEY, padding: crypto.constants.RSA_PKCS1_OAEP_PADDING, oaepHash: 'sha256' },
+    Buffer.from(wrappedB64, 'base64url')
+  );
+  try {
+    if (dek.length !== 32) throw new Error('DEK 长度异常');
+    const ct = Buffer.from(ctB64, 'base64url');
+    const tag = Buffer.from(tagB64, 'base64url');
+    const decipher = crypto.createDecipheriv('aes-256-gcm', dek, Buffer.from(ivB64, 'base64url'), { authTagLength: 16 });
+    decipher.setAAD(Buffer.from('member_id|midp|v1|' + ref, 'utf8'));
+    decipher.setAuthTag(tag);
+    const plain = Buffer.concat([decipher.update(ct), decipher.final()]).toString('utf8');
+    const expectedMask = Buffer.from(maskB64, 'base64url').toString('utf8');
+    if (memberMaskedId(plain) !== expectedMask) throw new Error('脱敏标签不符');
+    return plain;
+  } finally {
+    dek.fill(0);
+  }
 }
 
 export const ADMIN_USERNAME = 'admin';
@@ -463,9 +484,24 @@ export function toTable(text) {
   };
 }
 
+/**
+ * 按会员号筛出明细行：CSV 的「会员号密文」列是 midp:v1 令牌，服务端不解密；
+ * 测试用测试私钥解开后按原文/ref 匹配（空密文的历史行不参与匹配）。
+ */
+export function rowsOf(table, memberId) {
+  return table.records.filter((r) => {
+    const token = r['会员号密文'];
+    if (!token) return false;
+    let plain;
+    try { plain = openMember(token); } catch { return false; }
+    if (plain === memberId) return true;
+    try { return memberRef(plain) === memberId; } catch { return false; }
+  });
+}
+
 /** 按会员号取一行，找不到直接报错（避免断言在 undefined 上静默通过）。 */
 export function rowOf(table, memberId) {
-  const found = table.records.find((r) => r['会员号'] === memberId);
+  const found = rowsOf(table, memberId)[0];
   if (!found) throw new Error('CSV 中找不到会员号 ' + memberId + '；实际：' + JSON.stringify(table.records));
   return found;
 }

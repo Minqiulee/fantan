@@ -15,7 +15,7 @@ import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   startServer, makeClient, login, unlock, scan, resetSchema, databaseUrl,
-  startRound, resetRound, memberRef, exportCsv, toTable, ADMIN_PASSWORD, PLAYER_PASSWORD
+  startRound, resetRound, memberRef, exportCsv, toTable, rowOf, ADMIN_PASSWORD, PLAYER_PASSWORD
 } from './helpers.mjs';
 
 const WINDOW_MS = 1500;
@@ -156,14 +156,14 @@ test('开奖：超时关闭不拦开奖，归档里记未参赛', async () => {
 
   const csv = await exportCsv(api, token, { level: 'detail' });
   const t = toTable(csv.text);
-  const row = (pid) => t.records.find((r) => r['会员号'] === memberRef(pid));
+  const row = (pid) => rowOf(t, memberRef(pid));
 
   const x3row = row('X3');
   assert.ok(x3row, 'CSV 应有 X3 的明细（超时不是离场）');
-  assert.equal(x3row['是否提交'], '否', '超时未选 = 未参赛');
+  assert.equal(x3row['单双命中'], '未提交', '超时未选 = 未参赛');
   assert.equal(x3row['预测单双'], '');
 
-  assert.equal(row('X2')['是否提交'], '是', '补偿提交过的人算参赛');
+  assert.notEqual(row('X2')['单双命中'], '未提交', '补偿提交过的人算参赛');
   assert.equal(row('X1')['预测数字'], '8', '自动提交的内容进对账');
 
   const locked = await mine('X3');

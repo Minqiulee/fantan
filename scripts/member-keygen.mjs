@@ -1,62 +1,60 @@
 #!/usr/bin/env node
 /**
- * member-keygen.mjs — 生成会员号字段加密用的环境变量
+ * member-keygen.mjs — 生成会员号盲索引密钥（MEMBER_ID_PEPPER）
  * ------------------------------------------------------------------
- * 一把 RSA 密钥 + 一把随机 DEK，RSA 只负责包裹 DEK（见 lib/member-id.js 顶部说明）。
+ * 新架构（midp:v1 公钥混合加密）下，服务端只需要两样公开/半公开配置：
+ *   1. MEMBER_ID_PEPPER：盲索引 HMAC 密钥（本脚本生成，base64，≥32 字节，上线后不可更换）；
+ *   2. 会员号加密公钥：由管理员在管理界面「会员号加密密码」首次设置时，
+ *      在浏览器本地生成 RSA-2048 密钥对后上传公钥（app_config.member_vault_public_key），
+ *      并把用 Argon2id 加密的私钥备份密文上传到 app_config.member_vault_key_backup。
  *
- *   node scripts/member-keygen.mjs            # 生成 v1（含 MEMBER_ID_PEPPER）
- *   node scripts/member-keygen.mjs -v 2       # 轮换：新增 v2，pepper 沿用旧值
- *   node scripts/member-keygen.mjs -v 2 --pepper "$MEMBER_ID_PEPPER"   # 显式复用 pepper
+ * 本脚本**不生成也不输出任何私钥**：服务端只存加密备份密文，没有密码解不开。
+ * 如果输出私钥到环境变量/终端，服务端就又能绕过密码解密，架构上不允许。
  *
- * 输出直接就是 env 行，粘到部署平台（Fly secrets / K8s Secret / .env）即可。
- * 不要提交进仓库：私钥一旦进 git 历史，等于没有加密。
+ *   node scripts/member-keygen.mjs                  # 生成 pepper（首次上线）
+ *   node scripts/member-keygen.mjs --pepper <值>     # 确认并复用已有 pepper（不重新生成）
+ *
+ * 输出可直接粘到部署平台（Fly secrets / K8s Secret / .env）。
  */
 import crypto from 'node:crypto';
 
-function parseArgs(argv) {
-  const out = { version: 1, pepper: '', bits: 3072 };
-  for (let i = 0; i < argv.length; i += 1) {
-    const a = argv[i];
-    if (a === '-v' || a === '--version') out.version = Number(argv[++i]);
-    else if (a === '--pepper') out.pepper = String(argv[++i] || '');
-    else if (a === '--bits') out.bits = Number(argv[++i]);
-    else if (a === '-h' || a === '--help') out.help = true;
+const argv = process.argv.slice(2);
+let reuse = '';
+let help = false;
+for (let i = 0; i < argv.length; i += 1) {
+  const a = argv[i];
+  if (a === '--pepper') reuse = String(argv[++i] || '').trim();
+  else if (a === '-h' || a === '--help') help = true;
+  else {
+    console.error('未知参数：' + a);
+    process.exit(2);
   }
-  return out;
 }
-
-const args = parseArgs(process.argv.slice(2));
-if (args.help) {
-  console.log('用法: node scripts/member-keygen.mjs [-v 版本号] [--pepper 现有pepper] [--bits 3072]');
+if (help) {
+  console.log('用法: node scripts/member-keygen.mjs [--pepper 已有pepper]');
+  console.log('说明: 只生成/复用 MEMBER_ID_PEPPER（base64，32 字节）；公钥在管理界面设置密码时由浏览器生成并上传。');
   process.exit(0);
 }
-if (!Number.isInteger(args.version) || args.version < 1) {
-  console.error('版本号必须是 >= 1 的整数');
-  process.exit(1);
-}
-if (![2048, 3072, 4096].includes(args.bits)) {
-  console.error('RSA 位数只支持 2048 / 3072 / 4096');
-  process.exit(1);
-}
 
-const { publicKey, privateKey } = crypto.generateKeyPairSync('rsa', { modulusLength: args.bits });
-const dek = crypto.randomBytes(32);
-const wrapped = crypto.publicEncrypt(
-  { key: publicKey, padding: crypto.constants.RSA_PKCS1_OAEP_PADDING, oaepHash: 'sha256' },
-  dek
-);
-
-const privPem = privateKey.export({ type: 'pkcs8', format: 'pem' });
-const pepper = args.pepper ? args.pepper.trim() : crypto.randomBytes(32).toString('base64url');
-
-console.log('# ---- 会员号字段加密密钥（v' + args.version + '） ----');
-console.log('# 私钥只用于「解 DEK」，不参与逐字段加解密；DEK 换了旧密文仍可解（版本号写在密文里）');
-console.log('MEMBER_ID_KEY_VERSION=' + args.version);
-console.log('MEMBER_ID_KEY_' + args.version + '=' + wrapped.toString('base64'));
-console.log('MEMBER_ID_KEY_' + args.version + '_PRIVATE=' + Buffer.from(privPem, 'utf8').toString('base64'));
-if (args.pepper) {
-  console.log('# 复用已有 pepper（轮换场景必须这样做，否则历史 ref 全部失效）');
+let pepper = reuse;
+if (!pepper) {
+  pepper = crypto.randomBytes(32).toString('base64');
 } else {
-  console.log('# 首次上线才生成；此后**永远不要改**，改了等于把所有会员号的身份线剪断');
+  // 校验复用的 pepper：必须是 ≥32 字节的规范 base64
+  const raw = Buffer.from(pepper, 'base64');
+  if (raw.length < 32 || raw.toString('base64') !== pepper) {
+    console.error('--pepper 必须是 ≥32 字节的规范 base64');
+    process.exit(2);
+  }
+}
+
+console.log('# ---- 会员号盲索引密钥（MEMBER_ID_PEPPER） ----');
+if (!reuse) {
+  console.log('# 首次上线才生成；此后永远不要改，改了等于把所有会员号的身份线剪断');
+} else {
+  console.log('# 复用已有 pepper（轮换场景必须这样做）');
 }
 console.log('MEMBER_ID_PEPPER=' + pepper);
+console.log('# 会员号加密公钥不在环境变量里生成：');
+console.log('# 启动后由管理员在 /admin →「会员号加密密码」设置密码，浏览器本地生成 RSA-2048 密钥对并只上传公钥。');
+console.log('# 私钥明文只在管理员浏览器；服务端只存 Argon2id 加密的备份密文，任意浏览器凭正确密码可解锁。');

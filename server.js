@@ -1288,6 +1288,58 @@ function checkPlayerPassword(input) {
   return crypto.timingSafeEqual(h, playerPwHash);
 }
 
+/**
+ * 载入会员号加密公钥（非机密公共参数）。
+ * 来源优先级：环境变量 MEMBER_VAULT_PUBLIC_KEY 与库中 app_config.member_vault_public_key。
+ * 两边不一致时拒绝启动（不同公钥混用会让历史密文永久无法解开）。
+ * 没有公钥允许启动，但 /api/scan 会返回 503，直到管理员在页面设置密码并上传公钥。
+ */
+async function loadMemberVaultPublicKey() {
+  const stored = await db.getConfig('member_vault_public_key');
+  const current = memberId.hasPublicKey() ? memberId.publicKey() : '';
+  if (stored && current && stored !== current) {
+    throw new Error('app_config 中的会员号加密公钥与环境变量 MEMBER_VAULT_PUBLIC_KEY 不一致');
+  }
+  if (stored) {
+    if (!current) memberId.setPublicKey(stored);
+    console.log('[member-id] 已载入库中会员号加密公钥');
+  } else if (current) {
+    // 环境变量预置的公钥同样落库，供其他实例/重启后统一读取（只存公钥，不是密钥）
+    await db.insertConfigIfAbsent('member_vault_public_key', current);
+  }
+}
+
+/* ---------------- 会员号私钥备份（服务端只存密码包裹的密文，无私钥明文） ---------------- */
+const MEMBER_VAULT_BACKUP_ALLOWED = new Set(['v', 'alg', 'kdf', 'mem', 'iter', 'par', 'salt', 'iv', 'ct']);
+
+function isStrictB64url(s, minLen, maxLen) {
+  if (typeof s !== 'string' || s.length < minLen || s.length > maxLen) return false;
+  if (!/^[A-Za-z0-9_-]+$/.test(s)) return false;
+  try {
+    return Buffer.from(s, 'base64url').toString('base64url') === s;
+  } catch (e) { return false; }
+}
+
+/**
+ * 校验客户端上传的「密码包裹私钥备份」信封结构。
+ * 服务端只校验 KDF 参数/编码/长度，拿不到密码也解不开密文；
+ * 明确拒绝 password / privateKey 等明文字段，备份里只能有这 9 个公开字段。
+ */
+function validateMemberVaultBackup(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false;
+  const keys = Object.keys(raw);
+  if (keys.length !== MEMBER_VAULT_BACKUP_ALLOWED.size) return false;
+  for (const k of keys) if (!MEMBER_VAULT_BACKUP_ALLOWED.has(k)) return false;
+  if (raw.v !== 2 || raw.alg !== 'AES-256-GCM' || raw.kdf !== 'ARGON2ID') return false;
+  if (raw.mem !== 65536 || raw.iter !== 3 || raw.par !== 1) return false;
+  if (!isStrictB64url(raw.salt, 22, 22) || !isStrictB64url(raw.iv, 16, 16)) return false;
+  if (!isStrictB64url(raw.ct, 23, 32768)) return false;
+  if (Buffer.from(raw.salt, 'base64url').length !== 16) return false;
+  if (Buffer.from(raw.iv, 'base64url').length !== 12) return false;
+  const ct = Buffer.from(raw.ct, 'base64url');
+  return ct.length >= 17 && ct.length <= 16384;
+}
+
 /** 读取（首次则生成）绑定令牌签名密钥，存 app_config，重启后复用。 */
 async function loadBindSecret() {
   let v = await db.getConfig('player_bind_secret');
@@ -1959,26 +2011,56 @@ function buildCsv(header, rows) {
 }
 
 /* 列头常量：**顺序即契约**，下游脚本按位置/列名解析，改动等于破坏对账。
- * 需要新字段时只追加到末尾，不要插在中间、不要改名。
- * 两套列头都不含积分/总分字段——系统只记录每次猜测与实际开奖是否匹配。
- * 「锁定人」是该轮开奖的操作账号（与操作日志同源，空 = 无记录）。
- * 「会员号」列的**内容已变**：现在输出盲索引令牌 m_xxxx（不可逆、跨场次稳定），
- *   不再是二维码原文。列名保持不变（改名会打断按列名解析的下游），语义见 docs/member-id-encryption.md。
- * 「规则版本」是该轮所用规则（奖品四档 + 特殊数字）的版本号：
- *   取自场次开场时锁定的那一版，空 = 版本化之前的历史行（当时没有版本概念）。
- * 末列「会员号密文」是 member_enc 原文（`mid:v<n>:…`），供授权复原时喂给
- *   scripts/member-decrypt.mjs。**追加在末尾，不改动前面任何列的位置**：
- *   ref 仍是唯一的关联键（密文每次加密结果不同，跨行不可比），密文只做一次性解密。
- *   导出文件因此含可反解数据，按敏感文件管控（见 docs/member-id-encryption.md §9）。 */
+ * 对账导出不包含场次号/场次ID/场次名称等场次维度列（场次只用于导出筛选与文件名）。
+ * 「会员号密文」列输出 `member_enc`（`midp:v1:…` 公钥混合加密令牌）；服务端没有私钥，
+ *   **无法解密**。管理员浏览器在输入「会员号加密密码」解锁本机私钥后，逐条解密并把
+ *   下载文件里的该列改写为「会员号」原文；直接调用接口只能拿到密文。
+ * 「特殊数字命中」「奖品」「特殊数字奖品」按该轮绑定的规则版本（rule_version）计算：
+ *   无规则版本/未配置对应文案/未提交时置空，绝不编造默认文案。
+ * 列头不含积分/总分字段——系统只记录每次猜测与实际开奖是否匹配。 */
 const CSV_DETAIL_HEADER = [
-  '场次ID', '场次名称', '场次序号', '轮次号', '开奖数字', '开奖单双',
-  '锁定时间', '归档时间', '会员号', '预测单双', '预测数字', '是否提交',
-  '单双命中', '数字命中', '登记时间', '提交时间', '锁定人', '规则版本', '会员号密文'
+  '轮次号', '开奖数字', '开奖单双', '锁定时间', '会员号密文',
+  '预测单双', '预测数字', '单双命中', '数字命中', '特殊数字命中',
+  '登记时间', '提交时间', '奖品', '特殊数字奖品'
 ];
-const CSV_ROUND_HEADER = [
-  '场次ID', '场次名称', '场次序号', '轮次号', '开奖数字', '开奖单双',
-  '锁定时间', '归档时间', '扫码人数', '提交人数', '锁定人', '规则版本'
-];
+
+/** 取规则文案（三语对象 / 历史单语字符串）在当前导出语言（简 → 繁 → 英）下的值。 */
+function localizedPrizeText(field) {
+  if (field == null) return '';
+  if (typeof field === 'string') return field.trim();
+  if (typeof field !== 'object') return '';
+  for (const loc of PRIZE_LOCALES) {
+    const v = field[loc];
+    if (v != null && String(v).trim()) return String(v).trim();
+  }
+  return '';
+}
+
+/** 解析导出场次筛选：兼容 ?sid=a&sid=b、?sid=a,b 与 ?sids=a,b（去重、去空白、保序）。 */
+function parseSidFilter(url) {
+  const out = [];
+  for (const key of ['sid', 'sids']) {
+    for (const raw of url.searchParams.getAll(key)) {
+      for (const part of String(raw).split(',')) {
+        const sid = part.trim();
+        if (sid && !out.includes(sid)) out.push(sid);
+      }
+    }
+  }
+  return out;
+}
+
+/** 把所选场次转成文件名片段：带场次序号与场次 id，多选时全部列出（安全字符才保留）。 */
+function archiveSidFileTag(sids, seqMap) {
+  const parts = [];
+  for (const sid of sids) {
+    const seq = seqMap && seqMap[sid] != null ? 's' + Number(seqMap[sid]) + '-' : '';
+    const safeId = String(sid).replace(/[^0-9A-Za-z_-]+/g, '_').replace(/^_|_$/g, '');
+    const token = (seq + (safeId || 'session')).replace(/[^0-9A-Za-z_-]+/g, '_').replace(/^_|_$/g, '');
+    if (token) parts.push(token);
+  }
+  return parts.join('_');
+}
 const CSV_AUDIT_HEADER = [
   '时间', '账号', '角色', '操作', '场次ID', '对象', '明细', 'IP'
 ];
@@ -2458,7 +2540,22 @@ async function handleApi(req, res, url) {
     const deviceId = normalizeDeviceId(body.deviceId);
     if (!deviceId) return json(res, 400, { ok: false, code: 'device_invalid' });
 
-    // 加密就在这一层做：ref 给主键与接口，enc 给落库，maskedId 给页面
+    // 加密公钥可能由管理员在页面上传并存在 app_config：多实例/热更新时按需懒加载。
+    // 没有公钥就拒绝登记（503），绝不退回明文或旧版可解密方案。
+    if (!memberId.hasPublicKey()) {
+      try {
+        const storedKey = await db.getConfig('member_vault_public_key');
+        if (storedKey) memberId.setPublicKey(storedKey);
+      } catch (e) {
+        console.error('[member-id] 读取会员号公钥失败：' + e.message);
+      }
+    }
+    if (!memberId.hasPublicKey()) {
+      return json(res, 503, { ok: false, code: 'member_vault_not_initialized' });
+    }
+
+    // 加密就在这一层做：ref 给主键与接口，enc 给落库，maskedId 给页面。
+    // seal 使用管理员公钥做混合加密；服务端没有私钥，不能解密自己写入的数据。
     const id = memberId.ref(content);
     const enc = memberId.seal(content);
     const maskedId = memberId.mask(content);
@@ -3092,11 +3189,11 @@ async function handleApi(req, res, url) {
     });
   }
 
-  /* 对账导出（CSV，列头顺序固定，见 CSV_*_HEADER）。只导出「谁猜了什么、实际开了什么、匹配与否」，
+  /* 对账导出（CSV，列头顺序固定，见 CSV_DETAIL_HEADER）。只导出「谁猜了什么、实际开了什么、匹配与否」，
    * 不计算积分、不做跨场汇总——同一会员号在不同场次的记录就是一列行，逐行核对。
-   *   ?level=detail（默认）一人一轮一行，跨场次全量 —— 逐人核对猜测与实际结果
-   *   ?level=round   一轮一行（含 0 人轮次）—— 核对当天开了几轮
-   * 可选 ?sid= 只导某一场，?date= / ?from=&to= 指定区间（默认今天）。 */
+   *   ?level=detail（默认且唯一口径）一人一轮一行，跨场次全量 —— 逐人核对猜测与实际结果
+   * 可选场次筛选（多选）：?sid=a&sid=b / ?sid=a,b / ?sids=a,b，CSV 正文不含场次号；
+   * 所选场次号仅用于筛选与文件名。?date= / ?from=&to= 指定区间（默认今天）。 */
   if (req.method === 'GET' && url.pathname === '/api/archive/export.csv') {
     const admin = await requireAdmin(url.searchParams.get('token') || '');
     if (!admin) return json(res, 401, { ok: false, code: 'unauthorized' });
@@ -3104,58 +3201,91 @@ async function handleApi(req, res, url) {
     if (!range) return json(res, 400, { ok: false, code: 'bad_date_range' });
 
     const level = String(url.searchParams.get('level') || 'detail').toLowerCase();
-    if (!['detail', 'round'].includes(level)) {
-      return json(res, 400, { ok: false, code: 'bad_level', levels: ['detail', 'round'] });
+    if (level !== 'detail') {
+      return json(res, 400, { ok: false, code: 'bad_level', levels: ['detail'] });
     }
-    const sidFilter = String(url.searchParams.get('sid') || '');
+    const sidFilter = parseSidFilter(url);
 
-    let header;
-    let rows;
-    if (level === 'round') {
-      header = CSV_ROUND_HEADER;
-      const data = await db.archiveRoundRows(range.from, range.to, sidFilter);
-      rows = data.map((r) => [
-        r.session_id, r.session_name, Number(r.session_seq), Number(r.round),
-        Number(r.number), r.odd_even,
-        fmtArchiveTime(r.locked_at), fmtArchiveTime(r.archived_at),
-        Number(r.player_count), Number(r.submitted_count),
-        r.locked_by || '',
-        r.rule_version == null ? '' : Number(r.rule_version)
-      ]);
-    } else {
-      header = CSV_DETAIL_HEADER;
-      const data = await db.archiveEntryRows(range.from, range.to, sidFilter);
-      rows = data.map((r) => [
-        r.session_id, r.session_name, Number(r.session_seq), Number(r.round),
-        Number(r.drawn_number), r.drawn_odd_even,
-        fmtArchiveTime(r.locked_at), fmtArchiveTime(r.archived_at),
-        r.member_id,
+    const header = CSV_DETAIL_HEADER;
+    const data = await db.archiveEntryRows(range.from, range.to, sidFilter);
+    // 服务端不持有会员号私钥：只输出公钥密文，解密只能由管理员浏览器输入密码后完成。
+    // 历史行缺密文如实留空，不伪造也不做任何旧版密钥兜底。
+    for (const r of data) {
+      if (!r.member_enc) continue;
+      try {
+        memberId.decodeRow(r.member_id, r.member_enc);
+      } catch (e) {
+        console.error('[archive] CSV 导出失败：会员号密文格式异常或与 ref 不一致');
+        return json(res, 500, { ok: false, code: 'member_cipher_invalid' });
+      }
+    }
+    const rows = data.map((r) => {
+      const submitted = !!r.submitted;
+      const oeHit = submitted && !!r.odd_even_hit;
+      const numHit = submitted && !!r.number_hit;
+      // 规则版本为空（版本化之前的历史行）或版本记录缺失：奖品/特殊数字相关列一律置空
+      const hasRule = r.rule_version != null && r.rule_prizes != null && r.rule_bonus != null;
+      const rule = hasRule
+        ? {
+          prizes: normalizePrizeConfig(r.rule_prizes),
+          bonus: normalizeBonusConfig(r.rule_bonus)
+        }
+        : null;
+
+      let prize = '';
+      if (rule && submitted) {
+        const tier = numHit ? (oeHit ? 'both' : 'number') : (oeHit ? 'oddeven' : 'miss');
+        prize = localizedPrizeText(rule.prizes[tier] && rule.prizes[tier].title);
+      }
+
+      let specialHit = '';
+      if (rule && rule.bonus.number != null) {
+        specialHit = Number(r.drawn_number) === Number(rule.bonus.number) ? '命中' : '未中';
+      }
+
+      let specialPrize = '';
+      if (rule && submitted && specialHit === '命中') {
+        specialPrize = localizedPrizeText(rule.bonus.title);
+      }
+
+      return [
+        Number(r.round),
+        Number(r.drawn_number),
+        r.drawn_odd_even,
+        fmtArchiveTime(r.locked_at),
+        r.member_enc || '',
         r.odd_even == null ? '' : r.odd_even,
         r.number == null ? '' : Number(r.number),
-        r.submitted ? '是' : '否',
         // 部分提交：没选的那一项既不是「未提交」也不是「未中」，如实写「未选」
-        r.submitted ? (r.odd_even == null ? '未选' : (r.odd_even_hit ? '命中' : '未中')) : '未提交',
-        r.submitted ? (r.number == null ? '未选' : (r.number_hit ? '命中' : '未中')) : '未提交',
+        submitted ? (r.odd_even == null ? '未选' : (oeHit ? '命中' : '未中')) : '未提交',
+        submitted ? (r.number == null ? '未选' : (numHit ? '命中' : '未中')) : '未提交',
+        specialHit,
         fmtArchiveTime(r.registered_at),
         fmtArchiveTime(r.submitted_at),
-        r.locked_by || '',
-        r.rule_version == null ? '' : Number(r.rule_version),
-        // member_enc 为 NULL 只会出现在加密改造之前的历史归档行（不回填），如实留空
-        r.member_enc || ''
-      ]);
-    }
+        prize,
+        specialPrize
+      ];
+    });
 
     // 导出是一次「把营业额数据带走」的动作，必须留痕：谁、什么时候、导了什么口径、多少行
     await audit(req, admin, 'export_archive', {
-      sid: sidFilter,
+      sid: sidFilter.join(','),
       target: level,
-      detail: { level, date: range.label, from: range.from, to: range.to, rows: rows.length }
+      detail: {
+        level, date: range.label, from: range.from, to: range.to,
+        sids: sidFilter, rows: rows.length
+      }
     });
 
     const csv = buildCsv(header, rows);
     // 文件名只保留安全字符；日期里的 '-' 保留，区间里的 '~' 变 '_'
     const tag = range.label.replace(/[^0-9A-Za-z-]+/g, '_').replace(/^_|_$/g, '');
-    const filename = 'archive-' + level + '-' + (tag || 'range') + '.csv';
+    const seqMap = sidFilter.length ? await db.sessionSeqsByIds(sidFilter) : {};
+    const sidTag = sidFilter.length ? archiveSidFileTag(sidFilter, seqMap) : '';
+    const filename = 'archive-' + level + '-'
+      + (tag || 'range')
+      + (sidTag ? '-' + sidTag : '')
+      + '.csv';
     res.writeHead(200, {
       'Content-Type': 'text/csv; charset=utf-8',
       'Content-Disposition': 'attachment; filename="' + filename + '"',
@@ -3174,6 +3304,123 @@ async function handleApi(req, res, url) {
    * **对正在进行的场次没有任何影响**，只有之后新建的场次才锁定它。
    * 两个接口分开只是为了让管理界面按区块编辑，落库永远是一整套快照：
    * 改四档时特殊数字沿用当前最新版（反之亦然），不会把另一块清空。 */
+
+  /* ---------------- 会员号公钥登记 + 加密私钥备份（仅管理员） ----------------
+   * 管理员浏览器在设置「会员号加密密码」时本地生成 RSA 密钥对：
+   *   - 公钥（非机密）上传到这里，服务端只保存公钥并向 /api/scan 提供加密能力；
+   *   - 私钥用密码经 Argon2id 派生的密钥加密成「私钥备份」信封后上传；
+   *     服务端只保存这份密文，没有密码、没有派生密钥，无法直接解出私钥。
+   * 任意管理员浏览器输入正确密码可解出同一把私钥，从而解密 midp:v1 密文。
+   * 接口明确拒绝任何 password / privateKey / secret 等字段；公钥一经写入不可替换。 */
+  if (req.method === 'GET' && url.pathname === '/api/member-vault/status') {
+    const admin = await requireAdmin(url.searchParams.get('token') || '');
+    if (!admin) return json(res, 401, { ok: false, code: 'unauthorized' });
+    const mid = memberId.describe();
+    const storedPub = await db.getConfig('member_vault_public_key');
+    const backupRaw = await db.getConfig('member_vault_key_backup');
+    return json(res, 200, {
+      ok: true,
+      initialized: mid.publicKeyConfigured || !!storedPub,
+      backupAvailable: !!backupRaw,
+      publicKeyBits: mid.publicKeyBits,
+      scheme: mid.scheme,
+      version: mid.version,
+      backupKdf: 'ARGON2ID',
+      backupParams: { mem: 65536, iter: 3, par: 1 }
+    });
+  }
+
+  if (req.method === 'GET' && url.pathname === '/api/member-vault/key-backup') {
+    const admin = await requireAdmin(url.searchParams.get('token') || '');
+    if (!admin) return json(res, 401, { ok: false, code: 'unauthorized' });
+    const mid = memberId.describe();
+    const storedPub = await db.getConfig('member_vault_public_key');
+    const raw = await db.getConfig('member_vault_key_backup');
+    let backup = null;
+    if (raw) {
+      try { backup = JSON.parse(raw); } catch (e) { backup = null; }
+      if (!validateMemberVaultBackup(backup)) {
+        return json(res, 500, { ok: false, code: 'member_vault_backup_corrupt' });
+      }
+    }
+    const pub = memberId.hasPublicKey() ? memberId.publicKey() : (storedPub || null);
+    return json(res, 200, {
+      ok: true,
+      initialized: mid.publicKeyConfigured || !!storedPub,
+      publicKey: pub,
+      backup
+    });
+  }
+
+  if (req.method === 'PUT' && url.pathname === '/api/member-vault/key-backup') {
+    const body = await readBody(req);
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      return json(res, 400, { ok: false, code: 'bad_request' });
+    }
+    const admin = await requireAdmin(body.token);
+    if (!admin) return json(res, 401, { ok: false, code: 'unauthorized' });
+    const allowed = new Set(['token', 'backup']);
+    for (const k of Object.keys(body)) {
+      if (!allowed.has(k)) return json(res, 400, { ok: false, code: 'forbidden_field', field: k });
+    }
+    if (!validateMemberVaultBackup(body.backup)) {
+      return json(res, 400, { ok: false, code: 'invalid_backup' });
+    }
+    if (!memberId.hasPublicKey()) {
+      return json(res, 409, { ok: false, code: 'member_vault_not_initialized' });
+    }
+    await db.setConfig('member_vault_key_backup', JSON.stringify(body.backup));
+    await audit(req, admin, 'member_vault_backup', { target: 'key_backup' });
+    return json(res, 200, { ok: true, backupAvailable: true });
+  }
+
+  if (req.method === 'PUT' && url.pathname === '/api/member-vault/key') {
+    const body = await readBody(req);
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      return json(res, 400, { ok: false, code: 'bad_request' });
+    }
+    const admin = await requireAdmin(body.token);
+    if (!admin) return json(res, 401, { ok: false, code: 'unauthorized' });
+    const allowed = new Set(['token', 'publicKey', 'backup']);
+    for (const k of Object.keys(body)) {
+      if (!allowed.has(k)) return json(res, 400, { ok: false, code: 'forbidden_field', field: k });
+    }
+    let pub;
+    try {
+      pub = memberId.normalizePublicKey(body.publicKey);
+    } catch (e) {
+      return json(res, 400, { ok: false, code: 'invalid_public_key' });
+    }
+    const hasBackup = Object.prototype.hasOwnProperty.call(body, 'backup');
+    if (hasBackup && !validateMemberVaultBackup(body.backup)) {
+      return json(res, 400, { ok: false, code: 'invalid_backup' });
+    }
+    const envKey = memberId.publicKey();
+    if (envKey && envKey !== pub) {
+      return json(res, 409, { ok: false, code: 'public_key_mismatch' });
+    }
+    const stored = await db.getConfig('member_vault_public_key');
+    if (stored && stored !== pub) {
+      return json(res, 409, { ok: false, code: 'public_key_mismatch' });
+    }
+    if (!stored) {
+      const r = await db.insertConfigIfAbsent('member_vault_public_key', pub);
+      if (r.value && r.value !== pub) {
+        return json(res, 409, { ok: false, code: 'public_key_mismatch' });
+      }
+    }
+    if (!memberId.hasPublicKey()) memberId.setPublicKey(pub);
+    if (hasBackup) {
+      await db.setConfig('member_vault_key_backup', JSON.stringify(body.backup));
+    }
+    await audit(req, admin, hasBackup ? 'member_vault_key_with_backup' : 'member_vault_key', {
+      target: 'public_key', backup: hasBackup
+    });
+    const mid = memberId.describe();
+    return json(res, 200, {
+      ok: true, initialized: true, publicKeyBits: mid.publicKeyBits, backupSaved: hasBackup
+    });
+  }
 
   if (req.method === 'GET' && url.pathname === '/api/prize-config') {
     const admin = await requireAdmin(url.searchParams.get('token') || '');
@@ -3803,16 +4050,18 @@ async function start() {
   initPlayerPassword();
   initStaffSessionPassword();
 
-  // 会员号加密密钥先校验：缺配置就直接拒绝启动，不做「明文兜底」。
-  // 放在最前面是因为一旦跑起来，写进库的就只能是密文，密钥不对等于数据永久读不出来。
+  // 会员号盲索引 pepper 先校验：缺配置直接拒绝启动，不做「明文兜底」。
+  // 加密公钥可由环境变量或管理员页面配置；服务端只持有公钥，永远不持有私钥/密码。
   try {
     const mid = memberId.describe();
-    console.log('[member-id] 字段加密就绪：AES-256-GCM + RSA-OAEP 包裹，写入版本 v'
-      + mid.current + '，可用版本 [' + mid.versions.join(',') + ']');
+    console.log('[member-id] 公钥加密就绪：AES-256-GCM + RSA-OAEP 公钥包裹（服务端无私钥），'
+      + (mid.publicKeyConfigured
+        ? '公钥已配置（RSA ' + mid.publicKeyBits + ' 位）'
+        : '公钥尚未配置：需管理员登录 /admin 设置会员号加密密码后才能登记会员'));
   } catch (e) {
-    console.error('[member-id] 会员号加密密钥配置有问题，应用无法启动：');
+    console.error('[member-id] 会员号盲索引密钥配置有问题，应用无法启动：');
     console.error('  ' + e.message);
-    console.error('  生成方法：node scripts/member-keygen.mjs（详见 docs/member-id-encryption.md）');
+    console.error('  请配置 MEMBER_ID_PEPPER（详见 docs/member-id-encryption.md）');
     process.exit(1);
   }
 
@@ -3829,6 +4078,7 @@ async function start() {
     // （ON CONFLICT DO NOTHING），锁万一失效也不会分叉或撞主键。
     await db.withInitLock(async () => {
       await db.initDb();        // 幂等建表（缺失的表 / 新增的列，不改既有数据）
+      await loadMemberVaultPublicKey();
       await loadBindSecret();   // 绑定令牌签名密钥（存 app_config，重启复用）
       // 规则版本要先于场次就绪：新建场次会锁定「当时的最新一版」，
       // bootstrapRules 保证至少有一版，并把版本化之前建的场次挂到最早一版

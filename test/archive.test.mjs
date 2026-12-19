@@ -1,5 +1,5 @@
 /**
- * 主流程回归：锁定即归档 → 当日聚合 → 两种 CSV → reset 不动归档 → 跨场次分账。
+ * 主流程回归：锁定即归档 → 当日聚合 → 明细 CSV → reset 不动归档 → 跨场次分账。
  *
  * 这些断言是「对账契约」的可执行版本：
  *  - 列头顺序即契约，改动 CSV_*_HEADER 会在这里直接失败；
@@ -14,17 +14,13 @@ import assert from 'node:assert/strict';
 import {
   resetSchema, startServer, makeClient, withDb, freePort,
   ADMIN_USERNAME, login, unlock, scan, predict, confirm, resetRound, summary, exportCsv,
-  toTable, rowOf, memberRef, openMember
+  toTable, rowOf, rowsOf, memberRef, openMember
 } from './helpers.mjs';
 
 const CSV_DETAIL_HEADER = [
-  '场次ID', '场次名称', '场次序号', '轮次号', '开奖数字', '开奖单双',
-  '锁定时间', '归档时间', '会员号', '预测单双', '预测数字', '是否提交',
-  '单双命中', '数字命中', '登记时间', '提交时间', '锁定人', '规则版本', '会员号密文'
-];
-const CSV_ROUND_HEADER = [
-  '场次ID', '场次名称', '场次序号', '轮次号', '开奖数字', '开奖单双',
-  '锁定时间', '归档时间', '扫码人数', '提交人数', '锁定人', '规则版本'
+  '轮次号', '开奖数字', '开奖单双', '锁定时间', '会员号密文',
+  '预测单双', '预测数字', '单双命中', '数字命中', '特殊数字命中',
+  '登记时间', '提交时间', '奖品', '特殊数字奖品'
 ];
 
 describe('竞猜归档与对账', () => {
@@ -162,7 +158,7 @@ describe('竞猜归档与对账', () => {
     assert.equal(one.rounds, 1, '轮次数不能被 join 放大');
   });
 
-  it('明细 CSV：列头稳定、逐人命中正确、含逗号的会员号被转义', async () => {
+  it('明细 CSV：列头稳定、逐人命中正确、会员号只输出可解密密文', async () => {
     const r = await exportCsv(api, token, { level: 'detail' });
     assert.equal(r.status, 200);
     assert.match(r.headers.get('content-type'), /text\/csv/);
@@ -173,71 +169,56 @@ describe('竞猜归档与对账', () => {
     const table = toTable(r.text);
     assert.deepEqual(table.header, CSV_DETAIL_HEADER, '列头顺序即契约');
     assert.equal(table.rows.length, 3);
-    // 会员号列现在输出盲索引令牌：原文（含逗号的 M,003）不得出现在导出里
-    assert.ok(!r.text.includes('M,003'), '导出不得包含会员号原文');
+    // 服务端无私钥：CSV 的「会员号密文」列只输出 midp:v1 公钥密文，绝不出现会员号原文；
+    // 管理员浏览器用密码解锁私钥后再逐条解密（这里用测试私钥验证密文确实可还原）。
+    const decoded = table.records.map((rec) => openMember(rec['会员号密文'])).sort();
+    assert.deepEqual(decoded, ['M,003', 'M001', 'M002'], '密文必须能用对应私钥还原成会员号原文');
     for (const rec of table.records) {
-      assert.match(rec['会员号'], /^m_[0-9a-f]{32}$/, '会员号列必须是盲索引令牌');
-      // 末列是 member_enc 密文：格式对得上，且能反解回原文（供 member-decrypt.mjs 使用）
-      assert.match(rec['会员号密文'], /^mid:v\d+:[A-Za-z0-9_-]+:[A-Za-z0-9_-]+:[A-Za-z0-9_-]+$/,
-        '末列必须是 mid:v<n>:… 五段密文');
+      assert.match(rec['会员号密文'], /^midp:v1:m_[0-9a-f]{32}:/, '会员号密文列必须是 midp:v1 令牌');
+      assert.equal(rec['轮次号'], '1');
     }
-    // ref 与密文必须指向同一个人：按 ref 找到行，解出来就是那一行的会员号原文
     for (const plain of ['M001', 'M002', 'M,003']) {
-      const row = rowOf(table, memberRef(plain));
-      assert.equal(openMember(row['会员号密文']), plain, '解密结果必须与 ref 指向同一个会员');
+      assert.ok(!r.text.includes(plain), 'CSV 正文不得出现会员号明文：' + plain);
+      assert.equal(rowsOf(table, plain).length, 1, '原文能匹配到一行');
+      assert.equal(rowsOf(table, memberRef(plain)).length, 1, 'ref 与密文必须指向同一个人');
     }
 
     const m1 = rowOf(table, memberRef('M001'));
     assert.equal(m1['开奖数字'], '4');
     assert.equal(m1['开奖单双'], '双');
     assert.equal(m1['预测单双'], '单');
-    assert.equal(m1['是否提交'], '是');
     assert.equal(m1['单双命中'], '未中');
     assert.equal(m1['数字命中'], '未中');
+    assert.equal(m1['特殊数字命中'], '', '未启用特殊数字时置空');
+    assert.equal(m1['奖品'], '', '未配置奖品文案时置空');
+    assert.equal(m1['特殊数字奖品'], '');
 
     const m2 = rowOf(table, memberRef('M002'));
     assert.equal(m2['单双命中'], '命中', 'M002 猜双，开奖 4');
     assert.equal(m2['数字命中'], '未中');
 
     const m3 = rowOf(table, memberRef('M,003'));
-    assert.equal(m3['是否提交'], '否');
     assert.equal(m3['预测单双'], '');
+    assert.equal(m3['预测数字'], '');
     assert.equal(m3['单双命中'], '未提交');
     assert.equal(m3['数字命中'], '未提交');
-
-    for (const r of table.records) {
-      assert.equal(r['锁定人'], ADMIN_USERNAME, '每行都记录该轮锁定人');
-      assert.equal(r['规则版本'], '1', '每行都记录本轮所用的规则版本（全新库 = v1）');
-    }
+    assert.equal(m3['提交时间'], '');
+    assert.equal(m3['奖品'], '', '未提交没有奖品');
+    assert.equal(m3['特殊数字奖品'], '');
+    // 正文中不允许再出现任何场次列
+    assert.ok(!table.header.some((h) => /场次/.test(h)), 'CSV 列头不得含场次列');
   });
 
-  it('只有逐人逐轮明细与轮次核对两种口径，会员汇总口径已移除', async () => {
-    const removedLevel = await exportCsv(api, token, { level: 'member' });
-    assert.equal(removedLevel.status, 400);
-    assert.equal(removedLevel.body.code, 'bad_level');
-    assert.deepEqual(removedLevel.body.levels, ['detail', 'round'], '只保留不聚合的口径');
-
-    for (const level of ['detail', 'round']) {
-      const t = toTable((await exportCsv(api, token, { level })).text);
-      const joined = t.header.join(',');
-      assert.ok(!/积分|总分|得分|命中率/.test(joined), level + ' 不能出现积分/汇总列');
+  it('只保留逐人明细口径，会员汇总与轮次汇总口径已移除', async () => {
+    for (const level of ['member', 'round']) {
+      const r = await exportCsv(api, token, { level });
+      assert.equal(r.status, 400);
+      assert.equal(r.body.code, 'bad_level');
+      assert.deepEqual(r.body.levels, ['detail'], '只保留逐人明细口径');
     }
-  });
-
-  it('轮次 CSV：一轮一行，含扫码/提交人数', async () => {
-    const r = await exportCsv(api, token, { level: 'round' });
-    const table = toTable(r.text);
-    assert.deepEqual(table.header, CSV_ROUND_HEADER);
-    assert.equal(table.rows.length, 1);
-    const row = table.records[0];
-    assert.equal(row['场次ID'], sidA);
-    assert.equal(row['轮次号'], '1');
-    assert.equal(row['开奖数字'], '4');
-    assert.equal(row['扫码人数'], '3');
-    assert.equal(row['提交人数'], '2');
-    assert.equal(row['锁定人'], ADMIN_USERNAME, '轮次导出记录锁定人');
-    assert.equal(row['规则版本'], '1', '轮次导出末列是规则版本');
-    assert.match(row['锁定时间'], /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/);
+    const t = toTable((await exportCsv(api, token, { level: 'detail' })).text);
+    const joined = t.header.join(',');
+    assert.ok(!/积分|总分|得分|命中率/.test(joined), 'detail 不能出现积分/汇总列');
   });
 
   it('archive-sync 幂等：重复补齐不产生第二份归档', async () => {
@@ -269,7 +250,7 @@ describe('竞猜归档与对账', () => {
     assert.equal(s.body.members, 3);
   });
 
-  it('0 人轮次：进轮次口径，不进明细口径', async () => {
+  it('0 人轮次：计入归档轮次，不产生明细行', async () => {
     const locked = await confirm(api, token, sidA, 7);
     assert.equal(locked.status, 200);
     assert.equal(locked.body.archived, true);
@@ -278,12 +259,6 @@ describe('竞猜归档与对账', () => {
     assert.equal(s.body.rounds, 2);
     assert.equal(s.body.entries, 3, 'entries 只数真实登记录');
     assert.equal(s.body.members, 3);
-
-    const rounds = toTable((await exportCsv(api, token, { level: 'round' })).text);
-    assert.equal(rounds.rows.length, 2);
-    const empty = rounds.records.find((x) => x['轮次号'] === '2');
-    assert.equal(empty['扫码人数'], '0');
-    assert.equal(empty['开奖数字'], '7');
 
     const detail = toTable((await exportCsv(api, token, { level: 'detail' })).text);
     assert.equal(detail.rows.length, 3, '0 人轮次没有明细行');
@@ -315,16 +290,27 @@ describe('竞猜归档与对账', () => {
     assert.equal(bySid[sidB].members, 1);
     assert.equal(bySid[sidA].rounds, 2);
 
-    // 按场次筛选导出：只应看到 B 场那一行
-    const onlyB = toTable((await exportCsv(api, token, { level: 'detail', query: '&sid=' + sidB })).text);
+    // 按场次筛选导出：只应看到 B 场那一行；文件名带所选场次号/ID
+    const onlyBResp = await exportCsv(api, token, { level: 'detail', query: '&sid=' + sidB });
+    const onlyB = toTable(onlyBResp.text);
     assert.equal(onlyB.rows.length, 1);
-    assert.equal(onlyB.records[0]['场次ID'], sidB);
+    assert.equal(onlyB.records[0]['开奖数字'], '2');
+    assert.match(onlyBResp.headers.get('content-disposition'), new RegExp(sidB));
+    assert.ok(!onlyB.header.some((h) => /场次/.test(h)), '导出正文不得再出现场次列');
+
+    // 多选场次筛选（重复 sid / 逗号分隔两种写法结果一致），文件名体现全部所选场次号
+    const multi = await exportCsv(api, token, {
+      level: 'detail', query: '&sid=' + encodeURIComponent(sidA) + ',' + encodeURIComponent(sidB)
+    });
+    const multiTable = toTable(multi.text);
+    assert.equal(multiTable.rows.length, 4, 'A 场 3 人 + B 场 1 人');
+    const cd = multi.headers.get('content-disposition');
+    assert.ok(cd.includes(sidA) && cd.includes(sidB), '多选文件名应包含全部所选场次：' + cd);
 
     // 跨场导出：同一会员号在 A、B 两场各一行，逐行给出猜测与实际结果，不做合并
     const all = toTable((await exportCsv(api, token, { level: 'detail' })).text);
-    const m1Rows = all.records.filter((x) => x['会员号'] === memberRef('M001'));
+    const m1Rows = rowsOf(all, memberRef('M001'));
     assert.equal(m1Rows.length, 2, '两个场次各一行，不合并成一行');
-    assert.deepEqual(m1Rows.map((x) => x['场次ID']), [sidA, sidB], '按会员聚合展示时同一人的记录连续且按时间排列');
     assert.deepEqual(m1Rows.map((x) => x['开奖数字']), ['4', '2']);
     assert.deepEqual(m1Rows.map((x) => x['单双命中']), ['未中', '命中']);
     assert.deepEqual(m1Rows.map((x) => x['数字命中']), ['未中', '命中']);

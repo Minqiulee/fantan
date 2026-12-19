@@ -45,6 +45,8 @@
     document.title = t('brand') + ' · ' + t('adminTag');
     updateLangButton();
     if (fsHandle) fsHandle.update();
+    if (archiveLoaded) renderArchiveSessions();
+    if ($('memberPwdStatus')) renderMemberPwdStatus();
   }
 
   $('langBtn').addEventListener('click', function () {
@@ -75,16 +77,39 @@
     }).then(function (r) { return r.json(); });
   }
 
+  function putJson(path, body) {
+    return fetch(path, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body)
+    }).then(function (r) { return r.json(); });
+  }
+
   /* ---------- 弹窗 ---------- */
   var modalResolve = null;
+  var modalValidator = null;   // 可选：返回 true / 错误文案字符串 / Promise<true|string>
+  var modalBusy = false;
+  var modalIsPassword = false;
   var ICON = {
     warn: '<svg viewBox="0 0 24 24" fill="none" stroke="#f87171" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 9v4"/><path d="M12 17h.01"/><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/></svg>',
     plain: '<svg viewBox="0 0 24 24" fill="none" stroke="#4f8cff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg>'
   };
 
+  function setModalErr(msg) {
+    var el = $('modalErr');
+    if (el) el.textContent = msg ? String(msg) : '';
+  }
+
   /** 返回 Promise：确认 → true（带输入框时返回输入内容，空串也算确认）；取消 → false */
   function confirmModal(opts) {
-    if (modalResolve) modalResolve(false);
+    if (modalResolve) {
+      var prev = modalResolve;
+      modalResolve = null;
+      prev(false);
+    }
+    modalValidator = typeof opts.validate === 'function' ? opts.validate : null;
+    modalBusy = false;
+    modalIsPassword = !!opts.password;
     var box = $('modalBox');
     box.className = 'modal ' + (opts.type === 'warn' ? 'warn' : 'plain');
     $('modalIco').innerHTML = opts.type === 'warn' ? ICON.warn : ICON.plain;
@@ -92,12 +117,16 @@
     $('modalBody').innerHTML = opts.body || '';
     $('modalOk').textContent = opts.okText;
     $('modalCancel').textContent = opts.cancelText;
+    $('modalOk').disabled = false;
+    $('modalCancel').disabled = false;
+    setModalErr('');
     var inp = $('modalInput');
     inp.classList.toggle('hidden', !opts.input);
     if (opts.input) {
       inp.value = opts.value != null ? String(opts.value) : '';
       inp.type = opts.password ? 'password' : 'text';   // 重置密码时不回显明文
       inp.setAttribute('placeholder', opts.placeholder || '');
+      inp.setAttribute('maxlength', opts.password ? '128' : '24');
     }
     $('modalMask').classList.add('show');
     if (opts.input) setTimeout(function () { try { inp.focus(); } catch (e) { /* 忽略 */ } }, 120);
@@ -108,7 +137,14 @@
     $('modalMask').classList.remove('show');
     var inp = $('modalInput');
     var withInput = !inp.classList.contains('hidden');   // 带输入框的弹窗（新建场次）
-    var value = withInput ? inp.value.trim() : '';
+    var value = withInput ? (modalIsPassword ? inp.value : inp.value.trim()) : '';
+    if (modalIsPassword) inp.value = '';                 // 密码输入框关闭即清空，不在 DOM 留存
+    modalIsPassword = false;
+    modalValidator = null;
+    modalBusy = false;
+    setModalErr('');
+    $('modalOk').disabled = false;
+    $('modalCancel').disabled = false;
     if (modalResolve) {
       var r = modalResolve;
       modalResolve = null;
@@ -117,11 +153,56 @@
     }
   }
 
-  $('modalOk').addEventListener('click', function () { closeModal(true); });
+  $('modalOk').addEventListener('click', function () {
+    if (modalBusy) return;
+    if (!modalValidator) { closeModal(true); return; }
+    var inp = $('modalInput');
+    var val = modalIsPassword ? inp.value : inp.value.trim();
+    setModalErr('');
+    var out;
+    try {
+      out = modalValidator(val);
+    } catch (e) {
+      out = t('errOpFailed');
+    }
+    if (typeof out === 'string') {
+      setModalErr(out);
+      if (modalIsPassword) inp.value = '';
+      return;
+    }
+    if (!out || typeof out.then !== 'function') {
+      if (out === true) closeModal(true);
+      else setModalErr(t('errOpFailed'));
+      return;
+    }
+    var owner = modalResolve;
+    var pwMode = modalIsPassword;
+    modalBusy = true;
+    $('modalOk').disabled = true;
+    Promise.resolve(out).then(function (res) {
+      if (modalResolve !== owner) return;                // 已取消/已关闭，丢弃异步结果
+      modalBusy = false;
+      $('modalOk').disabled = false;
+      if (res === true) {
+        closeModal(true);
+      } else {
+        setModalErr(typeof res === 'string' && res ? res : t('errOpFailed'));
+        if (pwMode) {
+          try { $('modalInput').value = ''; $('modalInput').focus(); } catch (e) { /* 忽略 */ }
+        }
+      }
+    }).catch(function () {
+      if (modalResolve !== owner) return;
+      modalBusy = false;
+      $('modalOk').disabled = false;
+      setModalErr(t('errNetRetry'));
+      if (pwMode) { try { $('modalInput').value = ''; } catch (e) { /* 忽略 */ } }
+    });
+  });
   $('modalCancel').addEventListener('click', function () { closeModal(false); });
   $('modalMask').addEventListener('click', function (e) { if (e.target === $('modalMask')) closeModal(false); });
   $('modalInput').addEventListener('keydown', function (e) {
-    if (e.key === 'Enter') { e.preventDefault(); closeModal(true); }
+    if (e.key === 'Enter') { e.preventDefault(); $('modalOk').click(); }
     if (e.key === 'Escape') { e.preventDefault(); closeModal(false); }
   });
 
@@ -289,9 +370,15 @@
   /* ① 当日对账：归档口径只读聚合 + CSV 导出，与当前场次无关 */
   var archiveDate = '';
   var archiveLoaded = false;
+  var archiveSessionItems = [];   // 当前日期可选场次 [{sessionId, sessionName, sessionSeq}]
+  var archiveSelected = {};       // 导出筛选：选中的场次 id
+  var archiveListKey = '';        // 场次列表指纹：日期/列表变化时重置为默认全选
 
-  /** 四个二级视图共用一个切换函数：把入口区与各视图的显隐收在一处，避免互相打架 */
-  var VIEWS = { archive: 'archiveView', account: 'accountView', audit: 'auditView', prize: 'prizeView' };
+  /** 各二级视图共用一个切换函数：把入口区与各视图的显隐收在一处，避免互相打架 */
+  var VIEWS = {
+    archive: 'archiveView', account: 'accountView', audit: 'auditView',
+    prize: 'prizeView', memberPwd: 'memberPwdView'
+  };
 
   function showView(name) {
     var on = !!VIEWS[name];
@@ -305,7 +392,42 @@
     if (name === 'account') { loadAccounts(); }
     if (name === 'audit') { auditLoaded = true; refreshAudit(); }
     if (name === 'prize') { prizeLoaded = true; loadPrizes(); }
+    if (name === 'memberPwd') { renderMemberPwdStatus(); loadMemberVaultServerState(); }
     if (on) { try { window.scrollTo(0, 0); } catch (e) { /* 忽略 */ } }
+  }
+
+  /** 渲染「场次号」多选列表：每个选项带场次序号 + 名称，勾选状态即导出筛选条件 */
+  function renderArchiveSessions() {
+    var box = $('archiveSessionList');
+    if (!box) return;
+    if (!archiveSessionItems.length) {
+      box.innerHTML = '<div class="arch-session-empty">' + esc(t('archiveNoSessions')) + '</div>';
+      return;
+    }
+    box.innerHTML = archiveSessionItems.map(function (s) {
+      var checked = !!archiveSelected[s.sessionId];
+      var label = t('archiveSessionOption', {
+        seq: s.sessionSeq != null ? s.sessionSeq : '',
+        name: s.sessionName || s.sessionId
+      });
+      return '<label class="arch-session-item">' +
+        '<input type="checkbox" value="' + esc(s.sessionId) + '"' + (checked ? ' checked' : '') + '>' +
+        '<span>' + esc(label) + '</span></label>';
+    }).join('');
+  }
+
+  function selectedArchiveSids() {
+    return archiveSessionItems
+      .filter(function (s) { return !!archiveSelected[s.sessionId]; })
+      .map(function (s) { return s.sessionId; });
+  }
+
+  function setAllArchiveSessions(on) {
+    archiveSessionItems.forEach(function (s) {
+      if (on) archiveSelected[s.sessionId] = true;
+      else delete archiveSelected[s.sessionId];
+    });
+    renderArchiveSessions();
   }
 
   function refreshArchive() {
@@ -325,23 +447,478 @@
         var inp = $('archiveDate');
         // 未指定日期时把服务端口径的「今天」回填，避免空白日期造成误解
         if (!archiveDate && d.date && /^\d{4}-\d{2}-\d{2}$/.test(d.date)) inp.value = d.date;
+
+        var list = Array.isArray(d.bySession) ? d.bySession : [];
+        var key = (d.date || archiveDate || '') + '|' + list.map(function (x) {
+          return x.sessionId + ':' + x.sessionSeq + ':' + (x.sessionName || '');
+        }).join(',');
+        if (key !== archiveListKey) {
+          archiveListKey = key;
+          archiveSessionItems = list;
+          archiveSelected = {};
+          // 默认全选：不筛选即导出当日全部；用户取消勾选后按所选场次筛选
+          list.forEach(function (x) { archiveSelected[x.sessionId] = true; });
+          renderArchiveSessions();
+        }
       })
       .catch(function () {});
   }
 
-  function exportArchive(level) {
-    if (!token) return;
+  /* ---------- 会员号加密密码（Argon2id 加密私钥备份；密码不上送） ----------
+   * 密钥来源与派生：
+   *   - 首次设置时浏览器本地生成 RSA-2048 密钥对（公钥加密会员号 / 私钥解密）；
+   *   - 私钥用用户输入的密码经 Argon2id（64 MiB、3 轮、并行度 1、随机 16B 盐）
+   *     派生 32 字节密钥后以 AES-256-GCM 加密，形成「私钥备份」信封；
+   *   - 公钥与私钥备份上传服务端（app_config），密码、派生密钥、私钥明文绝不上送；
+   *   - 任意浏览器输入正确密码都能取回备份、解出同一把私钥并解密 midp:v1 密文；
+   *   - 改密只重包同一把私钥并覆盖服务端备份，旧密码立即失效；会员号密文无需重写。
+   * 解密失败：
+   *   - 密码错误在解锁私钥备份时失败（DECRYPT_FAILED），不进入任何密文解密、不输出明文、不下载；
+   *   - 私钥正确但会员号密文损坏/被篡改/错配时整份导出取消，不输出部分明文。 */
+  var MEMBER_VAULT_KEY = 'oe_member_key_vault_v2';
+  var memberVaultServer = { loaded: false, publicKey: null, backup: null };
+
+  /** 读取本机 v2 缓存信封（仅当前 Argon2id 版本；不接受旧 v1/PBKDF2 信封）。 */
+  function readMemberVault() {
+    var raw = null;
+    try { raw = localStorage.getItem(MEMBER_VAULT_KEY); } catch (e) {
+      return { state: 'corrupt', envelope: null };
+    }
+    if (raw == null) return { state: 'none', envelope: null };
+    try {
+      var env = JSON.parse(raw);
+      if (!env || typeof env !== 'object' || Array.isArray(env) || env.v !== 2) {
+        return { state: 'corrupt', envelope: null };
+      }
+      return { state: 'ok', envelope: env };
+    } catch (e) {
+      return { state: 'corrupt', envelope: null };
+    }
+  }
+
+  function renderMemberPwdStatus() {
+    var el = $('memberPwdStatus');
+    if (!el) return;
+    var v = readMemberVault();
+    var hasBackup = !!(memberVaultServer.loaded && memberVaultServer.backup);
+    if (hasBackup) el.textContent = t('memberPwdStatusSynced');
+    else if (v.state === 'ok') el.textContent = t('memberPwdStatusLocalOnly');
+    else if (v.state === 'none') el.textContent = t('memberPwdStatusUnset');
+    else el.textContent = t('memberPwdStatusCorrupt');
+    var oldRow = $('mpOldRow');
+    if (oldRow) oldRow.classList.toggle('hidden', !(hasBackup || v.state === 'ok'));
+  }
+
+  /** 读取服务端保存的公钥与私钥备份（密文）用于状态展示；失败不覆盖本机判断。 */
+  function loadMemberVaultServerState() {
+    if (!token) return Promise.resolve();
+    return fetch('/api/member-vault/key-backup?token=' + encodeURIComponent(token), { cache: 'no-store' })
+      .then(function (r) {
+        if (r.status === 401) {
+          memberVaultServer = { loaded: false, publicKey: null, backup: null };
+          setTimeout(forceLogout, 0);
+          return null;
+        }
+        return r.json().catch(function () { return null; }).then(function (d) {
+          if (!r.ok || !d || !d.ok) return d;
+          memberVaultServer = { loaded: true, publicKey: d.publicKey || null, backup: d.backup || null };
+          return d;
+        });
+      }).catch(function () { return null; })
+      .then(function () { renderMemberPwdStatus(); });
+  }
+
+  /** 极简 RFC 4180 CSV 解析：支持 BOM、引号转义与引号内换行。 */
+  function parseCsvTable(text) {
+    if (typeof text !== 'string' || !text) return null;
+    if (text.charCodeAt(0) === 0xFEFF) text = text.slice(1);
+    var rows = [];
+    var row = [];
+    var field = '';
+    var inQ = false;
+    for (var i = 0; i < text.length; i++) {
+      var ch = text.charAt(i);
+      if (inQ) {
+        if (ch === '"') {
+          if (text.charAt(i + 1) === '"') { field += '"'; i++; }
+          else inQ = false;
+        } else field += ch;
+      } else if (ch === '"') {
+        inQ = true;
+      } else if (ch === ',') {
+        row.push(field); field = '';
+      } else if (ch === '\r') {
+        if (text.charAt(i + 1) === '\n') i++;
+        row.push(field); field = ''; rows.push(row); row = [];
+      } else if (ch === '\n') {
+        row.push(field); field = ''; rows.push(row); row = [];
+      } else {
+        field += ch;
+      }
+    }
+    if (inQ) return null;
+    if (field !== '' || row.length) { row.push(field); rows.push(row); }
+    while (rows.length && (rows[rows.length - 1].length === 0
+      || (rows[rows.length - 1].length === 1 && rows[rows.length - 1][0] === ''))) rows.pop();
+    if (rows.length < 1) return null;
+    var header = rows.shift();
+    if (!header.length) return null;
+    return { header: header, rows: rows };
+  }
+
+  function csvCell(v) {
+    if (v === null || v === undefined) return '';
+    var s = String(v);
+    return /[",\r\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+  }
+
+  /** 校验服务端导出的 CSV：必须带「会员号密文」列（拒绝明文列直接绕过）。 */
+  function validateArchiveCsvText(text) {
+    var table = parseCsvTable(text);
+    if (!table) return null;
+    if (table.header.indexOf('会员号') >= 0) return null;       // 明文列不可信/不应出现
+    var idx = table.header.indexOf('会员号密文');
+    if (idx < 0) return null;
+    var MC = window.MemberVaultCrypto;
+    for (var i = 0; i < table.rows.length; i++) {
+      var r = table.rows[i];
+      if (r.length !== table.header.length) return null;
+      var val = r[idx] == null ? '' : String(r[idx]);
+      if (val === '') continue;                 // 历史归档行缺密文时如实留空
+      if (!MC || typeof MC.parseMemberToken !== 'function') return null;
+      try { MC.parseMemberToken(val); } catch (e) { return null; }
+    }
+    return { header: table.header, rows: table.rows, idx: idx };
+  }
+
+  function buildArchiveExportQuery(level, withSelection) {
     var q = '/api/archive/export.csv?level=' + encodeURIComponent(level) +
       '&token=' + encodeURIComponent(token) +
       (archiveDate ? '&date=' + encodeURIComponent(archiveDate) : '');
+    if (withSelection !== false) {
+      selectedArchiveSids().forEach(function (sidQ) {
+        q += '&sid=' + encodeURIComponent(sidQ);
+      });
+    }
+    return q;
+  }
+
+  function extractCsvFilename(cd, fallback) {
+    if (cd) {
+      var m = /filename\*?=(?:UTF-8''|")?([^";]+)"?/i.exec(cd);
+      if (m && m[1]) {
+        var name = m[1].trim();
+        try { name = decodeURIComponent(name); } catch (e) { /* 保留原串 */ }
+        if (name) return name;
+      }
+    }
+    return fallback;
+  }
+
+  function triggerCsvDownload(data) {
+    var blob = new Blob([data.buf], { type: 'text/csv; charset=utf-8' });
+    var url = URL.createObjectURL(blob);
     var a = document.createElement('a');
-    a.href = q;
-    a.download = '';
+    a.href = url;
+    a.download = data.filename || 'archive-detail.csv';
     a.rel = 'noopener';
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
-    toast(t('toastExportStarted'), 'ok');
+    setTimeout(function () { try { URL.revokeObjectURL(url); } catch (e) { /* 忽略 */ } }, 4000);
+  }
+
+  function bytesToBase64(buf) {
+    var bytes = new Uint8Array(buf);
+    var bin = '';
+    var chunk = 0x8000;
+    for (var i = 0; i < bytes.length; i += chunk) {
+      bin += String.fromCharCode.apply(null, bytes.subarray(i, Math.min(i + chunk, bytes.length)));
+    }
+    return btoa(bin);
+  }
+
+  /** 浏览器本地生成 RSA-2048 密钥对（公钥 SPKI / 私钥 PKCS8，base64）。 */
+  function generateMemberKeyPair() {
+    var c = window.crypto;
+    if (!c || !c.subtle) return Promise.reject(new Error('UNSUPPORTED'));
+    return c.subtle.generateKey(
+      { name: 'RSA-OAEP', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-256' },
+      true,
+      ['encrypt', 'decrypt']
+    ).then(function (pair) {
+      return Promise.all([
+        c.subtle.exportKey('spki', pair.publicKey),
+        c.subtle.exportKey('pkcs8', pair.privateKey)
+      ]);
+    }).then(function (bufs) {
+      return { publicKey: bytesToBase64(bufs[0]), privateKey: bytesToBase64(bufs[1]) };
+    });
+  }
+
+  /** 解密服务端 CSV 中的会员号密文并按原列序/行序重建为「会员号」明文 CSV。 */
+  function decryptArchiveCsv(parsed, privateKey) {
+    var MC = window.MemberVaultCrypto;
+    var tokens = parsed.rows.map(function (r) { return r[parsed.idx] == null ? '' : String(r[parsed.idx]); });
+    return MC.decryptMemberTokens(privateKey, tokens).then(function (plains) {
+      var outHeader = parsed.header.slice();
+      outHeader[parsed.idx] = '会员号';
+      var lines = [outHeader.map(csvCell).join(',')];
+      for (var i = 0; i < parsed.rows.length; i++) {
+        var row = parsed.rows[i].slice();
+        row[parsed.idx] = plains[i];
+        lines.push(row.map(csvCell).join(','));
+      }
+      var csv = '\ufeff' + lines.join('\r\n') + '\r\n';
+      return new TextEncoder().encode(csv);
+    });
+  }
+
+  /** 取服务端保存的私钥备份（密文）；任何浏览器均可取，解不开是因为没有正确密码。 */
+  function fetchMemberVaultBackup() {
+    return fetch('/api/member-vault/key-backup?token=' + encodeURIComponent(token), { cache: 'no-store' })
+      .then(function (r) {
+        if (r.status === 401) {
+          setTimeout(forceLogout, 0);
+          return { err: t('exportPwdUnauthorized'), unauthorized: true };
+        }
+        return r.json().catch(function () { return null; }).then(function (d) {
+          if (!r.ok || !d || !d.ok) {
+            if (d && d.code === 'member_vault_backup_corrupt') return { err: t('exportPwdDataError') };
+            return { err: t('exportPwdExportDataError') };
+          }
+          return { ok: true, publicKey: d.publicKey || null, backup: d.backup || null };
+        });
+      }, function () {
+        return { err: t('exportPwdNetError') };
+      });
+  }
+
+  /**
+   * 用密码解锁私钥：优先用服务端加密备份（跨浏览器 / 其他地方改过密码也以它为准），
+   * 服务端没有备份时才回退到本机 v2 缓存（正常情况下服务端备份始终存在）。
+   */
+  function unlockPrivateKeyWithPassword(pwd) {
+    var MC = window.MemberVaultCrypto;
+    return fetchMemberVaultBackup().then(function (srv) {
+      if (srv.err) return srv;
+      var source = srv.backup;
+      if (!source) {
+        var vault = readMemberVault();
+        if (vault.state === 'none') return { err: t('exportPwdNotSet') };
+        if (vault.state === 'corrupt') return { err: t('exportPwdDataError') };
+        source = vault.envelope;
+      }
+      return MC.decrypt(source, pwd).then(function (payload) {
+        if (!payload || typeof payload.privateKey !== 'string' || !payload.privateKey
+          || typeof payload.publicKey !== 'string' || !payload.publicKey) {
+          return { err: t('exportPwdDataError') };
+        }
+        if (srv.publicKey && payload.publicKey !== srv.publicKey) {
+          return { err: t('exportPwdDataError') };
+        }
+        return { privateKey: payload.privateKey, publicKey: payload.publicKey };
+      }, function (e) {
+        if (e && e.code === 'UNSUPPORTED') return { err: t('memberPwdCryptoUnsupported') };
+        if (e && e.code === 'DECRYPT_FAILED') return { err: t('exportPwdWrong') };
+        return { err: t('exportPwdDataError') };
+      });
+    });
+  }
+
+  /** 密码解锁私钥（服务端备份优先）→ 拉取服务端密文 CSV → 本地解密 → 生成明文 CSV。 */
+  function verifyPasswordAndFetchCsv(pwd, q) {
+    var MC = window.MemberVaultCrypto;
+    if (!MC || typeof MC.isSupported !== 'function' || !MC.isSupported()) {
+      return Promise.resolve({ err: t('memberPwdCryptoUnsupported') });
+    }
+    return unlockPrivateKeyWithPassword(pwd).then(function (unlocked) {
+      if (unlocked.err) return unlocked;
+      return fetch(q, { cache: 'no-store' }).then(function (r) {
+        if (r.status === 401) return { err: t('exportPwdUnauthorized'), unauthorized: true };
+        if (!r.ok) return { err: t('exportPwdExportDataError') };
+        var ct = r.headers.get('content-type') || '';
+        if (ct.indexOf('text/csv') < 0) return { err: t('exportPwdExportDataError') };
+        return r.arrayBuffer().then(function (buf) {
+          if (!buf || !buf.byteLength) return { err: t('exportPwdExportDataError') };
+          var text;
+          try { text = new TextDecoder('utf-8').decode(buf); } catch (e) {
+            return { err: t('exportPwdExportDataError') };
+          }
+          var parsed = validateArchiveCsvText(text);
+          if (!parsed) return { err: t('exportPwdExportDataError') };
+          return decryptArchiveCsv(parsed, unlocked.privateKey).then(function (outBuf) {
+            var fallback = 'archive-detail-' + (archiveDate || 'all') + '.csv';
+            return {
+              buf: outBuf,
+              filename: extractCsvFilename(r.headers.get('content-disposition'), fallback)
+            };
+          }, function () {
+            return { err: t('exportPwdTokenError') };
+          });
+        });
+      }, function () {
+        return { err: t('exportPwdNetError') };
+      });
+    });
+  }
+
+  $('mpSave').addEventListener('click', function () {
+    if (!token) return;
+    var newPwd = $('mpPwd').value;
+    var oldPwd = $('mpOldPwd') ? $('mpOldPwd').value : '';
+    $('mpErr').textContent = '';
+    if (!newPwd || !newPwd.trim()) {
+      $('mpErr').textContent = t('memberPwdEmpty');
+      return;
+    }
+    var MC = window.MemberVaultCrypto;
+    if (!MC || typeof MC.isSupported !== 'function' || !MC.isSupported()) {
+      $('mpErr').textContent = t('memberPwdCryptoUnsupported');
+      return;
+    }
+    var btn = $('mpSave');
+    if (btn.disabled) return;
+    btn.disabled = true;
+
+    function showError(e) {
+      $('mpPwd').value = '';
+      if ($('mpOldPwd')) $('mpOldPwd').value = '';
+      var msg = e && e.userMsg ? t(e.userMsg)
+        : (e && e.code === 'UNSUPPORTED' ? t('memberPwdCryptoUnsupported') : t('memberPwdSaveFail'));
+      $('mpErr').textContent = msg;
+    }
+
+    fetchMemberVaultBackup().then(function (srv) {
+      if (srv.unauthorized) throw { userMsg: 'exportPwdUnauthorized' };
+      if (srv.err) throw { userMsg: 'memberPwdNetError' };
+      var serverBackup = srv.backup || null;
+      var serverPublicKey = srv.publicKey || '';
+      var vault = readMemberVault();
+      var hasLocal = vault.state === 'ok';
+      var needOld = !!serverBackup || hasLocal;
+      if (needOld && (!oldPwd || !oldPwd.trim())) throw { userMsg: 'memberPwdOldRequired' };
+
+      if (!serverBackup && !hasLocal) {
+        if (vault.state === 'corrupt') throw { userMsg: 'memberPwdVaultCorrupt' };
+        if (serverPublicKey) throw { userMsg: 'memberPwdKeyConflict' };
+        // 首次设置：本地生成 RSA 密钥对，密码只用于加密私钥；服务端只收公钥 + 加密备份
+        return generateMemberKeyPair().then(function (keys) {
+          return MC.encrypt(newPwd, keys).then(function (env) {
+            return MC.decrypt(env, newPwd).then(function (again) {
+              if (!again || again.privateKey !== keys.privateKey || again.publicKey !== keys.publicKey) {
+                throw { userMsg: 'memberPwdSaveFail' };
+              }
+              return { env: env, publicKey: keys.publicKey, wasSet: false };
+            });
+          });
+        }, function () {
+          throw { userMsg: 'memberPwdCryptoUnsupported' };
+        });
+      }
+
+      // 已存在密钥：用当前密码解开服务端备份（无备份时用本机 v2 缓存），换新密码重新包裹同一把私钥
+      var source = serverBackup || vault.envelope;
+      return MC.decrypt(source, oldPwd).then(function (payload) {
+        if (!payload || typeof payload.privateKey !== 'string' || !payload.privateKey
+          || typeof payload.publicKey !== 'string' || !payload.publicKey) {
+          throw { userMsg: 'memberPwdVaultCorrupt' };
+        }
+        if (serverPublicKey && payload.publicKey !== serverPublicKey) {
+          throw { userMsg: 'memberPwdKeyConflict' };
+        }
+        return MC.encrypt(newPwd, {
+          privateKey: payload.privateKey, publicKey: payload.publicKey
+        }).then(function (env) {
+          return MC.decrypt(env, newPwd).then(function (again) {
+            if (!again
+              || again.privateKey !== payload.privateKey
+              || again.publicKey !== payload.publicKey) {
+              throw { userMsg: 'memberPwdSaveFail' };
+            }
+            return { env: env, publicKey: payload.publicKey, wasSet: true };
+          });
+        });
+      }, function (e) {
+        if (e && e.code === 'INVALID_DATA') throw { userMsg: 'memberPwdVaultCorrupt' };
+        if (e && e.code === 'UNSUPPORTED') throw { userMsg: 'memberPwdCryptoUnsupported' };
+        throw { userMsg: 'memberPwdOldWrong' };
+      });
+    }).then(function (prepared) {
+      return putJson('/api/member-vault/key', {
+        token: token, publicKey: prepared.publicKey, backup: prepared.env
+      }).then(function (d) {
+        if (!d || !d.ok) {
+          if (d && d.code === 'unauthorized') { setTimeout(forceLogout, 0); throw { userMsg: 'exportPwdUnauthorized' }; }
+          if (d && d.code === 'public_key_mismatch') throw { userMsg: 'memberPwdKeyConflict' };
+          throw { userMsg: 'memberPwdSaveFail' };
+        }
+        return prepared;
+      }, function () {
+        throw { userMsg: 'memberPwdNetError' };
+      });
+    }).then(function (prepared) {
+      try {
+        localStorage.setItem(MEMBER_VAULT_KEY, JSON.stringify(prepared.env));
+      } catch (e) {
+        throw { userMsg: 'memberPwdSaveFail' };
+      }
+      memberVaultServer = { loaded: true, publicKey: prepared.publicKey, backup: prepared.env };
+      $('mpPwd').value = '';
+      if ($('mpOldPwd')) $('mpOldPwd').value = '';
+      renderMemberPwdStatus();
+      toast(t(prepared.wasSet ? 'memberPwdReplaced' : 'memberPwdSaveOk'), 'ok');
+    }).catch(function (e) {
+      showError(e);
+    }).then(function () { btn.disabled = false; }, function () { btn.disabled = false; });
+  });
+
+  $('entryMemberPwd').addEventListener('click', function () { showView('memberPwd'); });
+  $('memberPwdBack').addEventListener('click', function () { showView(''); });
+
+  function exportArchive(level) {
+    if (!token) return;
+    var sids = selectedArchiveSids();
+    if (archiveSessionItems.length && !sids.length) {
+      toast(t('archivePickSession'), 'err');
+      return;
+    }
+    var q = buildArchiveExportQuery(level, true);
+    var pending = null;
+    confirmModal({
+      type: 'plain',
+      title: t('exportPwdTitle'),
+      body: t('exportPwdBody'),
+      input: true,
+      password: true,
+      placeholder: t('exportPwdPlaceholder'),
+      okText: t('exportPwdOk'),
+      cancelText: t('modalCancelText'),
+      validate: function (pwd) {
+        if (!pwd || !pwd.trim()) return t('exportPwdEmpty');
+        return verifyPasswordAndFetchCsv(pwd, q).then(function (res) {
+          if (res && res.err) {
+            if (res.unauthorized) setTimeout(forceLogout, 0);
+            return res.err;
+          }
+          pending = res;
+          return true;
+        });
+      }
+    }).then(function (result) {
+      if (!result || !pending) return;
+      var data = pending;
+      pending = null;
+      try {
+        triggerCsvDownload(data);
+      } catch (e) {
+        toast(t('exportPwdExportDataError'), 'err');
+        return;
+      }
+      toast(t('toastExportStarted'), 'ok');
+    }).catch(function () {
+      toast(t('exportPwdNetError'), 'err');
+    });
   }
 
   $('entryArchive').addEventListener('click', function () { showView('archive'); });
@@ -350,6 +927,14 @@
     archiveDate = this.value || '';
     refreshArchive();
   });
+  $('archiveSessionList').addEventListener('change', function (e) {
+    var cb = e.target;
+    if (!cb || cb.type !== 'checkbox') return;
+    if (cb.checked) archiveSelected[cb.value] = true;
+    else delete archiveSelected[cb.value];
+  });
+  $('archiveSessAll').addEventListener('click', function () { setAllArchiveSessions(true); });
+  $('archiveSessNone').addEventListener('click', function () { setAllArchiveSessions(false); });
   Array.prototype.forEach.call(document.querySelectorAll('#archiveView .arch-actions button'), function (b) {
     b.addEventListener('click', function () { exportArchive(b.getAttribute('data-level')); });
   });

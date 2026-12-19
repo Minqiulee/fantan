@@ -102,6 +102,17 @@
     background:rgba(0,0,0,.25); border:1px solid var(--card-border); }
   .stats .st .n { font-size:26px; font-weight:800; color:var(--gold); }
   .stats .st .t { font-size:12px; color:var(--muted); margin-top:3px; }
+  .arch-filter { margin-top:14px; padding:12px; border-radius:14px;
+    background:rgba(0,0,0,.22); border:1px solid var(--card-border); }
+  .arch-filter-head { display:flex; align-items:center; justify-content:space-between; gap:8px;
+    font-size:12px; color:var(--muted); margin-bottom:9px; }
+  .arch-filter-tools { display:flex; gap:6px; flex:none; }
+  .arch-session-list { display:flex; flex-wrap:wrap; gap:8px; }
+  .arch-session-item { display:inline-flex; align-items:center; gap:6px; padding:7px 10px;
+    border-radius:10px; background:rgba(255,255,255,.06); border:1px solid var(--card-border);
+    font-size:12px; color:var(--text); cursor:pointer; user-select:none; }
+  .arch-session-item input { accent-color:var(--accent); margin:0; }
+  .arch-session-empty { font-size:12px; color:var(--muted); }
   .arch-actions { display:flex; gap:8px; margin-top:14px; flex-wrap:wrap; }
   .arch-actions button { flex:1; min-width:92px; padding:11px 10px; font-size:13px; font-weight:600;
     border-radius:11px; cursor:pointer; font-family:inherit;
@@ -273,6 +284,9 @@
   }
   .modal .m-input:focus { border-color:var(--accent); }
   .modal .m-input::placeholder { color:#68789a; }
+  .modal .m-err { min-height:18px; margin:-10px 0 12px; font-size:12.5px; line-height:1.5; color:var(--bad);
+    white-space:pre-line; text-align:left; }
+  .modal .m-err:empty { display:none; }
   .modal .m-actions { display:flex; gap:10px; }
   .modal .m-actions button { flex:1; padding:13px 0; font-size:16px; font-weight:700; font-family:inherit;
     border:none; border-radius:12px; cursor:pointer; letter-spacing:1px; transition:transform .08s ease, opacity .2s; }

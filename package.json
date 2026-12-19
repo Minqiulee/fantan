@@ -8,8 +8,7 @@
     "start:local": "node --env-file=.env server.js",
     "test": "node test/run.mjs",
     "test:scan": "node test/run.mjs --only=scan-login",
-    "member-keygen": "node scripts/member-keygen.mjs",
-    "member-decrypt": "node scripts/member-decrypt.mjs"
+    "member-keygen": "node scripts/member-keygen.mjs"
   },
   "dependencies": {
     "pg": "^8.13.1"
