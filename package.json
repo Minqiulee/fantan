@@ -6,6 +6,7 @@
   "scripts": {
     "start": "node server.js",
     "start:local": "node --env-file=.env server.js",
+    "dev:local": "node scripts/dev-local.mjs",
     "test": "node test/run.mjs",
     "test:scan": "node test/run.mjs --only=scan-login",
     "member-keygen": "node scripts/member-keygen.mjs"

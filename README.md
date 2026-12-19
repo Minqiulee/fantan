@@ -85,6 +85,10 @@
 
 ## 4. 快速开始（本地）
 
+**一键起本地环境（推荐）**：`npm run dev:local` 会生成 `.env.local`（0600，勿提交）、起本地 Postgres 容器、补装缺失依赖、启动应用并等 `/readyz` 通过后打印四个入口。首次会随机生成 `MEMBER_ID_PEPPER` 与管理员密码（密码只打印一次，之后只在文件里）；`.env.local` 里的口令可自行改。`npm run dev:local -- status` 看状态，`npm run dev:local -- down` 停库（数据保留），`-- down --reset --yes-reset` 删容器（数据不可恢复）。详见 `node scripts/dev-local.mjs --help`。
+
+首次扫码前须登录 `/admin` →「会员号加密密码」设置密码：浏览器本地生成 RSA 密钥对、只上传公钥与 Argon2id 加密的私钥备份；未设置时 `/api/scan` 返回 503。
+
 ### 4.1 起一个本地 Postgres
 
 ```bash
