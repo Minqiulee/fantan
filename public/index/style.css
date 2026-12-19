@@ -332,6 +332,23 @@
   /* 键面单位后缀：1羊 2羊 …（英文下为空） */
   .numgrid button .u { font-size:.62em; font-style:normal; margin-left:.06em; }
 
+  /* 提交预测卡（#cardPred）：从数字键盘往下是一条「固定槽位」的消息区 + 提交按钮。
+     错误提示、未选齐提示、已截止提示叠放在同一格网格里、互相占位，
+     槽位高度取三者中最高者，显隐只切换可见性，不改占位：
+     键盘 → 消息槽(12px) → 提交按钮 的净间距恒为 12px，提示出现/消失时
+     键盘与提交按钮的位置都不动，卡片高度也不变（槽位按最长的一条两行文案预留，
+     单行文案都落在槽内；只有超过两行的文案才会把槽撑高）。 */
+  .pred-msg {
+    display:grid; min-height:60px; margin:12px 0; padding:8px 0; align-items:start;
+  }
+  .pred-msg > * {
+    grid-area:1 / 1; margin:0; min-height:0; min-width:0;
+    line-height:1.5; overflow-wrap:anywhere; white-space:normal;
+  }
+  .pred-msg > .hidden { display:block !important; visibility:hidden; }
+  .pred-msg > .err { margin:0; }
+  .pred-msg > .hint { margin:0; }
+
   /* 席位选择（4 列数字块；占用态置灰不可点） */
   .seat-grid { display:grid; grid-template-columns:repeat(4,1fr); gap:9px; }
   .seat-opt {
