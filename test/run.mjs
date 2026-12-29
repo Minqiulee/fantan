@@ -43,7 +43,8 @@ const ALL_FILES = [
   'test/identity.test.mjs',
   'test/presence.test.mjs',
   'test/seat.test.mjs',
-  'test/scan-login.test.mjs'
+  'test/scan-login.test.mjs',
+  'test/export-decrypt-e2e.mjs'
 ];
 
 /** --only=<substring>：只跑文件名命中的那几个（调试单个用例时省时间）。 */

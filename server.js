@@ -2029,19 +2029,78 @@ function buildCsv(header, rows) {
   return '\ufeff' + lines.join('\r\n') + '\r\n';
 }
 
-/* 列头常量：**顺序即契约**，下游脚本按位置/列名解析，改动等于破坏对账。
+/* 对账 CSV 的列定义：**字段含义 + 顺序** 一起定义，行数据按同一份定义生成，
+ * 避免只改列头文案而把数据留在旧位置。
+ *   key    -> 取自归档行的哪个字段（含义）
+ *   header -> 输出列头文案（按要求固定，含繁体「局數/登記時間/…」）
+ *   value  -> 如何把该字段转成导出文本
+ * 顺序即契约：要调顺序只改数组顺序，列头与数据会同步重排。
  * 对账导出不包含场次号/场次ID/场次名称等场次维度列（场次只用于导出筛选与文件名）。
- * 「会员号密文」列输出 `member_enc`（`midp:v2:…` 公钥混合加密令牌，兼容历史 v1）；服务端没有私钥，
- *   **无法解密**。管理员浏览器在输入「会员号加密密码」解锁本机私钥后，逐条解密并把
- *   下载文件里的该列改写为「会员号」原文；直接调用接口只能拿到密文。
- * 「特殊数字命中」「奖品」「特殊数字奖品」按该轮绑定的规则版本（rule_version）计算：
- *   无规则版本/未配置对应文案/未提交时置空，绝不编造默认文案。
+ * 「會員號密文」列输出 `member_enc`（`midp:v2:…` 公钥混合加密令牌，兼容历史 v1）；服务端没有私钥无法解密；
+ *   管理员浏览器输入「会员号加密密码」解锁本机私钥后逐条解密，把该列改为会员号原文、
+ *   并把列头更名为「會員號」再下载。
+ * 奖品/额外奖赏相关列按该轮绑定的规则版本（rule_version）计算：
+ *   无规则版本 / 未配置文案 / 未提交时置空，绝不编造默认文案。
  * 列头不含积分/总分字段——系统只记录每次猜测与实际开奖是否匹配。 */
-const CSV_DETAIL_HEADER = [
-  '轮次号', '开奖数字', '开奖单双', '锁定时间', '会员号密文',
-  '预测单双', '预测数字', '单双命中', '数字命中', '特殊数字命中',
-  '登记时间', '提交时间', '奖品', '特殊数字奖品'
+function archiveRuleOf(r) {
+  const hasRule = r.rule_version != null && r.rule_prizes != null && r.rule_bonus != null;
+  if (!hasRule) return null;
+  return {
+    prizes: normalizePrizeConfig(r.rule_prizes),
+    bonus: normalizeBonusConfig(r.rule_bonus)
+  };
+}
+
+function archiveSpecialHit(r) {
+  const rule = archiveRuleOf(r);
+  if (!rule || rule.bonus.number == null) return '';
+  return Number(r.drawn_number) === Number(rule.bonus.number) ? '命中' : '未中';
+}
+
+const CSV_DETAIL_COLUMNS = [
+  { key: 'round', header: '局數',
+    value: (r) => Number(r.round) },
+  { key: 'registered_at', header: '登記時間',
+    value: (r) => fmtArchiveTime(r.registered_at) },
+  { key: 'submitted_at', header: '提交下注時間',
+    value: (r) => fmtArchiveTime(r.submitted_at) },
+  // 列头直出为「會員號密文」，值是密文；管理界面输入密码后解密为明文并把列头更名为「會員號」再下载
+  { key: 'member_enc', header: '會員號密文',
+    value: (r) => r.member_enc || '' },
+  { key: 'pred_odd_even', header: '預測單雙',
+    value: (r) => (r.odd_even == null ? '' : r.odd_even) },
+  { key: 'drawn_odd_even', header: '當局開獎單雙',
+    value: (r) => r.drawn_odd_even },
+  { key: 'odd_even_hit', header: '單雙命中',
+    // 部分提交：没选的那一项既不是「未提交」也不是「未中」，如实写「未选」
+    value: (r) => (r.submitted ? (r.odd_even == null ? '未选' : (r.odd_even_hit ? '命中' : '未中')) : '未提交') },
+  { key: 'pred_number', header: '預測數字',
+    value: (r) => (r.number == null ? '' : Number(r.number)) },
+  { key: 'drawn_number', header: '當局開獎數字',
+    value: (r) => Number(r.drawn_number) },
+  { key: 'number_hit', header: '數字命中',
+    value: (r) => (r.submitted ? (r.number == null ? '未选' : (r.number_hit ? '命中' : '未中')) : '未提交') },
+  // 列头按要求固定为「"8"額外獎賞」：判定口径仍是该轮绑定规则的特殊数字（bonus.number），不随列头数字写死
+  { key: 'special_hit', header: '"8"額外獎賞',
+    value: (r) => archiveSpecialHit(r) },
+  { key: 'prize', header: '獲得獎賞',
+    value: (r) => {
+      const rule = archiveRuleOf(r);
+      if (!rule || !r.submitted) return '';
+      const oeHit = !!r.odd_even_hit;
+      const numHit = !!r.number_hit;
+      const tier = numHit ? (oeHit ? 'both' : 'number') : (oeHit ? 'oddeven' : 'miss');
+      return localizedPrizeText(rule.prizes[tier] && rule.prizes[tier].title);
+    } },
+  { key: 'special_prize', header: '獲得額外獎賞',
+    value: (r) => {
+      const rule = archiveRuleOf(r);
+      if (!rule || !r.submitted || archiveSpecialHit(r) !== '命中') return '';
+      return localizedPrizeText(rule.bonus.title);
+    } }
 ];
+
+const CSV_DETAIL_HEADER = CSV_DETAIL_COLUMNS.map((c) => c.header);
 
 /** 取规则文案（三语对象 / 历史单语字符串）在当前导出语言（简 → 繁 → 英）下的值。 */
 function localizedPrizeText(field) {
@@ -3235,53 +3294,7 @@ async function handleApi(req, res, url) {
         return json(res, 500, { ok: false, code: 'member_cipher_invalid' });
       }
     }
-    const rows = data.map((r) => {
-      const submitted = !!r.submitted;
-      const oeHit = submitted && !!r.odd_even_hit;
-      const numHit = submitted && !!r.number_hit;
-      // 规则版本为空（版本化之前的历史行）或版本记录缺失：奖品/特殊数字相关列一律置空
-      const hasRule = r.rule_version != null && r.rule_prizes != null && r.rule_bonus != null;
-      const rule = hasRule
-        ? {
-          prizes: normalizePrizeConfig(r.rule_prizes),
-          bonus: normalizeBonusConfig(r.rule_bonus)
-        }
-        : null;
-
-      let prize = '';
-      if (rule && submitted) {
-        const tier = numHit ? (oeHit ? 'both' : 'number') : (oeHit ? 'oddeven' : 'miss');
-        prize = localizedPrizeText(rule.prizes[tier] && rule.prizes[tier].title);
-      }
-
-      let specialHit = '';
-      if (rule && rule.bonus.number != null) {
-        specialHit = Number(r.drawn_number) === Number(rule.bonus.number) ? '命中' : '未中';
-      }
-
-      let specialPrize = '';
-      if (rule && submitted && specialHit === '命中') {
-        specialPrize = localizedPrizeText(rule.bonus.title);
-      }
-
-      return [
-        Number(r.round),
-        Number(r.drawn_number),
-        r.drawn_odd_even,
-        fmtArchiveTime(r.locked_at),
-        r.member_enc || '',
-        r.odd_even == null ? '' : r.odd_even,
-        r.number == null ? '' : Number(r.number),
-        // 部分提交：没选的那一项既不是「未提交」也不是「未中」，如实写「未选」
-        submitted ? (r.odd_even == null ? '未选' : (oeHit ? '命中' : '未中')) : '未提交',
-        submitted ? (r.number == null ? '未选' : (numHit ? '命中' : '未中')) : '未提交',
-        specialHit,
-        fmtArchiveTime(r.registered_at),
-        fmtArchiveTime(r.submitted_at),
-        prize,
-        specialPrize
-      ];
-    });
+    const rows = data.map((r) => CSV_DETAIL_COLUMNS.map((c) => c.value(r)));
 
     // 导出是一次「把营业额数据带走」的动作，必须留痕：谁、什么时候、导了什么口径、多少行
     await audit(req, admin, 'export_archive', {

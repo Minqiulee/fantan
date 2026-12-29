@@ -17,10 +17,13 @@ import {
   toTable, rowOf, rowsOf, memberRef, openMember
 } from './helpers.mjs';
 
+/* 列头文案与顺序是硬约束：局數, 登記時間, 提交下注時間, 會員號密文, 預測單雙,
+ * 當局開獎單雙, 單雙命中, 預測數字, 當局開獎數字, 數字命中, "8"額外獎賞,
+ * 獲得獎賞, 獲得額外獎賞（管理界面解密导出时第 4 列更名为「會員號」） */
 const CSV_DETAIL_HEADER = [
-  '轮次号', '开奖数字', '开奖单双', '锁定时间', '会员号密文',
-  '预测单双', '预测数字', '单双命中', '数字命中', '特殊数字命中',
-  '登记时间', '提交时间', '奖品', '特殊数字奖品'
+  '局數', '登記時間', '提交下注時間', '會員號密文', '預測單雙',
+  '當局開獎單雙', '單雙命中', '預測數字', '當局開獎數字', '數字命中',
+  '"8"額外獎賞', '獲得獎賞', '獲得額外獎賞'
 ];
 
 describe('竞猜归档与对账', () => {
@@ -169,13 +172,13 @@ describe('竞猜归档与对账', () => {
     const table = toTable(r.text);
     assert.deepEqual(table.header, CSV_DETAIL_HEADER, '列头顺序即契约');
     assert.equal(table.rows.length, 3);
-    // 服务端无私钥：CSV 的「会员号密文」列只输出 midp:v2 公钥密文（带 keyId），绝不出现会员号原文；
-    // 管理员浏览器用密码解锁私钥后再逐条解密（这里用测试私钥验证密文确实可还原）。
-    const decoded = table.records.map((rec) => openMember(rec['会员号密文'])).sort();
+    // 服务端无私钥：CSV 的「會員號密文」列只输出 midp:v2 公钥密文（带 keyId），绝不出现会员号原文；
+    // 管理员浏览器用密码解锁私钥后再逐条解密并更名为「會員號」（这里用测试私钥验证密文确实可还原）。
+    const decoded = table.records.map((rec) => openMember(rec['會員號密文'])).sort();
     assert.deepEqual(decoded, ['M,003', 'M001', 'M002'], '密文必须能用对应私钥还原成会员号原文');
     for (const rec of table.records) {
-      assert.match(rec['会员号密文'], /^midp:v2:[0-9a-f]{16}:m_[0-9a-f]{32}:/, '会员号密文列必须是 midp:v2 令牌');
-      assert.equal(rec['轮次号'], '1');
+      assert.match(rec['會員號密文'], /^midp:v2:[0-9a-f]{16}:m_[0-9a-f]{32}:/, '會員號密文列必须是 midp:v2 令牌');
+      assert.equal(rec['局數'], '1');
     }
     for (const plain of ['M001', 'M002', 'M,003']) {
       assert.ok(!r.text.includes(plain), 'CSV 正文不得出现会员号明文：' + plain);
@@ -184,27 +187,27 @@ describe('竞猜归档与对账', () => {
     }
 
     const m1 = rowOf(table, memberRef('M001'));
-    assert.equal(m1['开奖数字'], '4');
-    assert.equal(m1['开奖单双'], '双');
-    assert.equal(m1['预测单双'], '单');
-    assert.equal(m1['单双命中'], '未中');
-    assert.equal(m1['数字命中'], '未中');
-    assert.equal(m1['特殊数字命中'], '', '未启用特殊数字时置空');
-    assert.equal(m1['奖品'], '', '未配置奖品文案时置空');
-    assert.equal(m1['特殊数字奖品'], '');
+    assert.equal(m1['當局開獎數字'], '4');
+    assert.equal(m1['當局開獎單雙'], '双');
+    assert.equal(m1['預測單雙'], '单');
+    assert.equal(m1['單雙命中'], '未中');
+    assert.equal(m1['數字命中'], '未中');
+    assert.equal(m1['"8"額外獎賞'], '', '未启用特殊数字时置空');
+    assert.equal(m1['獲得獎賞'], '', '未配置奖品文案时置空');
+    assert.equal(m1['獲得額外獎賞'], '');
 
     const m2 = rowOf(table, memberRef('M002'));
-    assert.equal(m2['单双命中'], '命中', 'M002 猜双，开奖 4');
-    assert.equal(m2['数字命中'], '未中');
+    assert.equal(m2['單雙命中'], '命中', 'M002 猜双，开奖 4');
+    assert.equal(m2['數字命中'], '未中');
 
     const m3 = rowOf(table, memberRef('M,003'));
-    assert.equal(m3['预测单双'], '');
-    assert.equal(m3['预测数字'], '');
-    assert.equal(m3['单双命中'], '未提交');
-    assert.equal(m3['数字命中'], '未提交');
-    assert.equal(m3['提交时间'], '');
-    assert.equal(m3['奖品'], '', '未提交没有奖品');
-    assert.equal(m3['特殊数字奖品'], '');
+    assert.equal(m3['預測單雙'], '');
+    assert.equal(m3['預測數字'], '');
+    assert.equal(m3['單雙命中'], '未提交');
+    assert.equal(m3['數字命中'], '未提交');
+    assert.equal(m3['提交下注時間'], '');
+    assert.equal(m3['獲得獎賞'], '', '未提交没有奖品');
+    assert.equal(m3['獲得額外獎賞'], '');
     // 正文中不允许再出现任何场次列
     assert.ok(!table.header.some((h) => /场次/.test(h)), 'CSV 列头不得含场次列');
   });
@@ -294,7 +297,7 @@ describe('竞猜归档与对账', () => {
     const onlyBResp = await exportCsv(api, token, { level: 'detail', query: '&sid=' + sidB });
     const onlyB = toTable(onlyBResp.text);
     assert.equal(onlyB.rows.length, 1);
-    assert.equal(onlyB.records[0]['开奖数字'], '2');
+    assert.equal(onlyB.records[0]['當局開獎數字'], '2');
     assert.match(onlyBResp.headers.get('content-disposition'), new RegExp(sidB));
     assert.ok(!onlyB.header.some((h) => /场次/.test(h)), '导出正文不得再出现场次列');
 
@@ -311,11 +314,11 @@ describe('竞猜归档与对账', () => {
     const all = toTable((await exportCsv(api, token, { level: 'detail' })).text);
     const m1Rows = rowsOf(all, memberRef('M001'));
     assert.equal(m1Rows.length, 2, '两个场次各一行，不合并成一行');
-    assert.deepEqual(m1Rows.map((x) => x['开奖数字']), ['4', '2']);
-    assert.deepEqual(m1Rows.map((x) => x['单双命中']), ['未中', '命中']);
-    assert.deepEqual(m1Rows.map((x) => x['数字命中']), ['未中', '命中']);
-    assert.equal(m1Rows[1]['预测单双'], '双');
-    assert.equal(m1Rows[1]['预测数字'], '2');
+    assert.deepEqual(m1Rows.map((x) => x['當局開獎數字']), ['4', '2']);
+    assert.deepEqual(m1Rows.map((x) => x['單雙命中']), ['未中', '命中']);
+    assert.deepEqual(m1Rows.map((x) => x['數字命中']), ['未中', '命中']);
+    assert.equal(m1Rows[1]['預測單雙'], '双');
+    assert.equal(m1Rows[1]['預測數字'], '2');
   });
 
   it('日期与区间筛选：非法日期返回 400，空区间导出只有表头', async () => {

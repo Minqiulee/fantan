@@ -8,12 +8,12 @@
  *  - 不引入测试框架依赖，使用 Node 内置 node:test。
  */
 import { spawn } from 'node:child_process';
+import crypto from 'node:crypto';
+import { createRequire } from 'node:module';
 import net from 'node:net';
 import path from 'node:path';
-import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { Client } from 'pg';
-import { createRequire } from 'node:module';
 
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -514,12 +514,12 @@ export function toTable(text) {
 }
 
 /**
- * 按会员号筛出明细行：CSV 的「会员号密文」列是 midp 令牌，服务端不解密；
+ * 按会员号筛出明细行：CSV 的「會員號密文」列是 midp 令牌，服务端不解密；
  * 测试用测试私钥解开后按原文/ref 匹配（空密文的历史行不参与匹配）。
  */
 export function rowsOf(table, memberId) {
   return table.records.filter((r) => {
-    const token = r['会员号密文'];
+    const token = r['會員號密文'];
     if (!token) return false;
     let plain;
     try { plain = openMember(token); } catch { return false; }

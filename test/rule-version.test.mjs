@@ -242,11 +242,11 @@ test('新开一轮重绑最新规则：同一场次跨轮版本可辨，进行�
   const detailTable = toTable((await exportCsv(api, adminToken, { level: 'detail' })).text);
   const aRow = rowOf(detailTable, memberRef('RULE-A'));
   assert.ok(aRow, '找不到 RULE-A 的明细行');
-  assert.equal(aRow['奖品'], '旧 · 都中', 'RULE-A 按 v1 的奖品文案');
-  assert.equal(aRow['特殊数字命中'], '未中');
+  assert.equal(aRow['獲得獎賞'], '旧 · 都中', 'RULE-A 按 v1 的奖品文案');
+  assert.equal(aRow['"8"額外獎賞'], '未中');
   const bRow = rowOf(detailTable, memberRef('RULE-B'));
   assert.ok(bRow, '找不到 RULE-B 的明细行');
-  assert.equal(bRow['奖品'], '再改一次', 'RULE-B 按最新版奖品文案');
+  assert.equal(bRow['獲得獎賞'], '再改一次', 'RULE-B 按最新版奖品文案');
 
   // 归档行也落了版本（对账 CSV 只是它的一种展示，库里同样可查）
   const archived = await withDb(async (c) => {

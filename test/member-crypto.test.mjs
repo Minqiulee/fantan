@@ -14,15 +14,29 @@
  *   B. 集成：真实 server + Postgres（服务端公钥来自环境变量）
  *   C. 集成：无公钥冷启动 → 拒绝扫码（503）→ 浏览器上传公钥后才允许写入
  */
-import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import { createRequire } from 'node:module';
+import { after, before, describe, it } from 'node:test';
 
 import {
-  resetSchema, startServer, makeClient, withDb, databaseUrl,
-  login, unlock, scan, predict, summary, exportCsv, toTable,
-  memberRef, memberMaskedId, openMember, memberKeyId, MEMBER_ENV, MEMBER_VAULT_PRIVATE_KEY
+  databaseUrl,
+  exportCsv,
+  login,
+  makeClient,
+  MEMBER_ENV, MEMBER_VAULT_PRIVATE_KEY,
+  memberKeyId,
+  memberMaskedId,
+  memberRef,
+  openMember,
+  predict,
+  resetSchema,
+  scan,
+  startServer,
+  summary,
+  toTable,
+  unlock,
+  withDb
 } from './helpers.mjs';
 
 const require = createRequire(import.meta.url);
@@ -432,9 +446,9 @@ describe('会员号加密：落库与出网', () => {
     const csv = await exportCsv(api, token, { level: 'detail' });
     assert.equal(csv.status, 200);
     const table = toTable(csv.text);
-    assert.ok(table.header.includes('会员号密文'), '必须包含「会员号密文」列');
-    assert.ok(!table.header.includes('会员号'), '服务端不得输出解密后的「会员号」列');
-    const toks = table.records.map((r) => r['会员号密文']);
+    assert.ok(table.header.includes('會員號密文'), '必须包含「會員號密文」列（接口侧装的是密文）');
+    assert.ok(!table.header.includes('會員號'), '接口直出不得出现「會員號」列');
+    const toks = table.records.map((r) => r['會員號密文']);
     assert.ok(toks.length >= 3);
     for (const t of toks) assert.match(t, /^midp:v2:[0-9a-f]{16}:m_[0-9a-f]{32}:/);
     for (const plain of [A, B, C]) assert.ok(!csv.text.includes(plain), 'CSV 里不得出现明文：' + plain);
@@ -559,7 +573,7 @@ describe('会员号加密：落库与出网', () => {
     const csv = await exportCsv(api, token, { level: 'detail' });
     assert.equal(csv.status, 200);
     const table = toTable(csv.text);
-    const tokens = table.records.map((r) => r['会员号密文']).filter(Boolean);
+    const tokens = table.records.map((r) => r['會員號密文']).filter(Boolean);
     const plains = await MC.decryptMemberTokens(got.privateKey, tokens);
     for (const plain of [A, B, C]) assert.ok(plains.includes(plain), '跨浏览器解出：' + plain);
 

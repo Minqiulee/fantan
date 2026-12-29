@@ -79,7 +79,7 @@ midp:v2:<keyId>:<ref>:<maskB64url>:<wrappedDEK>:<iv>:<ct>:<tag>
      - 私钥备份的单独更新入口（改密重包同一把私钥、旧部署补传备份）；要求服务端已有公钥，否则 `409 member_vault_not_initialized`；
      - 同样严格校验信封字段、KDF 参数与编码，拒绝任何敏感明文字段；写审计 `member_vault_backup`。
 5. **对账导出** `GET /api/archive/export.csv`：
-   - 第 5 列列名为 `会员号密文`，输出 `member_enc` 原样令牌；
+   - 第 4 列列名为 `會員號密文`，输出 `member_enc` 原样令牌；
    - 导出前逐行 `decodeRow()` 校验，任何一行密文结构错误 → 整份 `500 member_cipher_invalid`，不输出半份或坏令牌；
    - 历史行无密文时该列留空（不伪造、不回填）；
    - 服务端在导出链路中**不做任何解密**；审计 `export_archive` 只记口径、日期、场次、行数。

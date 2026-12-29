@@ -160,11 +160,11 @@ test('开奖：超时关闭不拦开奖，归档里记未参赛', async () => {
 
   const x3row = row('X3');
   assert.ok(x3row, 'CSV 应有 X3 的明细（超时不是离场）');
-  assert.equal(x3row['单双命中'], '未提交', '超时未选 = 未参赛');
-  assert.equal(x3row['预测单双'], '');
+  assert.equal(x3row['單雙命中'], '未提交', '超时未选 = 未参赛');
+  assert.equal(x3row['預測單雙'], '');
 
-  assert.notEqual(row('X2')['单双命中'], '未提交', '补偿提交过的人算参赛');
-  assert.equal(row('X1')['预测数字'], '8', '自动提交的内容进对账');
+  assert.notEqual(row('X2')['單雙命中'], '未提交', '补偿提交过的人算参赛');
+  assert.equal(row('X1')['預測數字'], '8', '自动提交的内容进对账');
 
   const locked = await mine('X3');
   assert.equal(locked.body.locked, true, '开奖后照常进结果页');

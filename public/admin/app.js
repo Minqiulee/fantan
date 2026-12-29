@@ -576,12 +576,19 @@
     return /[",\r\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
   }
 
-  /** 校验服务端导出的 CSV：必须带「会员号密文」列（拒绝明文列直接绕过）。 */
+  /** 校验服务端导出的 CSV：必须带「會員號密文」列（拒絕明文列直接绕过）。
+   * 服务端直出列头即「會員號密文」，解密后由 decryptArchiveCsv 更名为「會員號」；
+   * 「會員號」不能进这个白名单，否则明文列可以直接通过校验。历史版本「会员号密文」仅作兼容。 */
+  var ARCHIVE_ENC_HEADERS = ['會員號密文', '会员号密文'];
+
   function validateArchiveCsvText(text) {
     var table = parseCsvTable(text);
     if (!table) return null;
-    if (table.header.indexOf('会员号') >= 0) return null;       // 明文列不可信/不应出现
-    var idx = table.header.indexOf('会员号密文');
+    var idx = -1;
+    for (var h = 0; h < ARCHIVE_ENC_HEADERS.length; h++) {
+      var found = table.header.indexOf(ARCHIVE_ENC_HEADERS[h]);
+      if (found >= 0) { idx = found; break; }
+    }
     if (idx < 0) return null;
     var MC = window.MemberVaultCrypto;
     for (var i = 0; i < table.rows.length; i++) {
@@ -661,7 +668,7 @@
   }
 
   /**
-   * 解密服务端 CSV 中的会员号密文并按原列序/行序重建为「会员号」明文 CSV。
+   * 解密服务端 CSV 中的会员号密文并按原列序/行序重建为「會員號」明文 CSV。
    * 传入当前公钥指纹：旧密钥纪元/解不开的历史密文输出占位「[已失效]」，不再阻断整份导出。
    */
   function decryptArchiveCsv(parsed, privateKey, publicKey) {
@@ -669,7 +676,8 @@
     var tokens = parsed.rows.map(function (r) { return r[parsed.idx] == null ? '' : String(r[parsed.idx]); });
     return MC.decryptMemberTokens(privateKey, tokens, { publicKey: publicKey }).then(function (plains) {
       var outHeader = parsed.header.slice();
-      outHeader[parsed.idx] = '会员号';
+      // 解密导出：该列固定使用「會員號」文案（与列头契约一致），其余列头原样保留。
+      outHeader[parsed.idx] = '會員號';
       var lines = [outHeader.map(csvCell).join(',')];
       for (var i = 0; i < parsed.rows.length; i++) {
         var row = parsed.rows[i].slice();
