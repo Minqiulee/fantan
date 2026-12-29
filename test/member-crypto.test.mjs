@@ -1,10 +1,11 @@
 /**
- * 会员号加密：算法层单测 + 落库/出网端到端断言（midp:v1 公钥混合加密）。
+ * 会员号加密：算法层单测 + 落库/出网端到端断言（midp:v2 公钥混合加密，兼容读取 v1）。
  *
  * 安全模型：
  *   - 服务端只持盲索引 pepper 与 RSA 公钥，**没有任何解密能力**；
- *   - 密文 `midp:v1:<ref>:<mask>:<wrappedDEK>:<iv>:<ct>:<tag>` 由随机 DEK（AES-256-GCM，
- *     AAD 绑定 ref）加密会员号、RSA-OAEP-SHA256 公钥包裹 DEK 生成；
+ *   - 密文 `midp:v2:<keyId>:<ref>:<mask>:<wrappedDEK>:<iv>:<ct>:<tag>` 由随机 DEK（AES-256-GCM，
+ *     AAD 绑定 keyId+ref）加密会员号、RSA-OAEP-SHA256 公钥包裹 DEK 生成；
+ *     keyId 为公钥 SPKI DER 的 SHA-256 前 16 hex，用于区分密钥纪元；
  *   - 私钥只在管理员浏览器生成，由「会员号加密密码」经 Argon2id 派生密钥加密成备份后上传；
  *     服务端只保存这份密文备份，拿不到密码也解不开；任意浏览器输入正确密码可解出同一把私钥；
  *   - 读取路径只解析密文结构/标签，不接受的输入一律报错，不做明文降级。
@@ -21,7 +22,7 @@ import { createRequire } from 'node:module';
 import {
   resetSchema, startServer, makeClient, withDb, databaseUrl,
   login, unlock, scan, predict, summary, exportCsv, toTable,
-  memberRef, memberMaskedId, openMember, MEMBER_ENV, MEMBER_VAULT_PRIVATE_KEY
+  memberRef, memberMaskedId, openMember, memberKeyId, MEMBER_ENV, MEMBER_VAULT_PRIVATE_KEY
 } from './helpers.mjs';
 
 const require = createRequire(import.meta.url);
@@ -43,8 +44,52 @@ function genRsa(bits = 2048) {
 
 function decryptToken(token, privateKey) {
   const parts = token.split(':');
+  assert.equal(parts.length, 9, '应为 midp:v2 九段令牌');
+  assert.equal(parts[0], 'midp');
+  assert.equal(parts[1], 'v2');
+  assert.match(parts[2], /^[0-9a-f]{16}$/, '令牌必须带公钥指纹 keyId');
+  const [, , keyId, ref, maskB64, wrappedB64, ivB64, ctB64, tagB64] = parts;
+  const dek = crypto.privateDecrypt(
+    { key: privateKey, padding: crypto.constants.RSA_PKCS1_OAEP_PADDING, oaepHash: 'sha256' },
+    Buffer.from(wrappedB64, 'base64url')
+  );
+  const decipher = crypto.createDecipheriv(
+    'aes-256-gcm', dek, Buffer.from(ivB64, 'base64url'), { authTagLength: 16 }
+  );
+  decipher.setAAD(Buffer.from('member_id|midp|v2|' + keyId + '|' + ref, 'utf8'));
+  decipher.setAuthTag(Buffer.from(tagB64, 'base64url'));
+  const plain = Buffer.concat([
+    decipher.update(Buffer.from(ctB64, 'base64url')), decipher.final()
+  ]).toString('utf8');
+  assert.equal(Buffer.from(maskB64, 'base64url').toString('utf8'), '****' + Array.from(plain).slice(-3).join(''));
+  return plain;
+}
+
+/** 手搓一条历史 midp:v1 八段令牌（无 keyId、AAD 不带指纹），用于兼容读取测试。 */
+function sealLegacyV1(codec, plain, publicKey) {
+  const keyObj = typeof publicKey === 'string' ? crypto.createPublicKey(publicKey) : publicKey;
+  const ref = codec.ref(plain);
+  const mask = codec.mask(plain);
+  const dek = crypto.randomBytes(32);
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', dek, iv, { authTagLength: 16 });
+  cipher.setAAD(Buffer.from('member_id|midp|v1|' + ref, 'utf8'));
+  const ct = Buffer.concat([cipher.update(plain, 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  const wrapped = crypto.publicEncrypt(
+    { key: keyObj, padding: crypto.constants.RSA_PKCS1_OAEP_PADDING, oaepHash: 'sha256' }, dek
+  );
+  return ['midp', 'v1', ref, Buffer.from(mask, 'utf8').toString('base64url'),
+    wrapped.toString('base64url'), iv.toString('base64url'),
+    ct.toString('base64url'), tag.toString('base64url')].join(':');
+}
+
+function openLegacyV1(token, privateKey) {
+  const parts = token.split(':');
   assert.equal(parts.length, 8);
-  const [, , ref, maskB64, wrappedB64, ivB64, ctB64, tagB64] = parts;
+  assert.equal(parts[0], 'midp');
+  assert.equal(parts[1], 'v1');
+  const [, , ref, , wrappedB64, ivB64, ctB64, tagB64] = parts;
   const dek = crypto.privateDecrypt(
     { key: privateKey, padding: crypto.constants.RSA_PKCS1_OAEP_PADDING, oaepHash: 'sha256' },
     Buffer.from(wrappedB64, 'base64url')
@@ -54,11 +99,9 @@ function decryptToken(token, privateKey) {
   );
   decipher.setAAD(Buffer.from('member_id|midp|v1|' + ref, 'utf8'));
   decipher.setAuthTag(Buffer.from(tagB64, 'base64url'));
-  const plain = Buffer.concat([
+  return Buffer.concat([
     decipher.update(Buffer.from(ctB64, 'base64url')), decipher.final()
   ]).toString('utf8');
-  assert.equal(Buffer.from(maskB64, 'base64url').toString('utf8'), '****' + Array.from(plain).slice(-3).join(''));
-  return plain;
 }
 
 /* ---------------- A. 算法层 ---------------- */
@@ -102,13 +145,15 @@ describe('会员号加密：算法层（公钥混合加密）', () => {
     }
   });
 
-  it('seal：输出 midp:v1 八段令牌，不含原文，附带的 ref/脱敏标签可读库校验', () => {
+  it('seal：输出 midp:v2 九段令牌（带公钥指纹），不含原文，附带的 ref/脱敏标签可读库校验', () => {
     const enc = codec.seal(PLAIN);
-    assert.match(enc, /^midp:v1:m_[0-9a-f]{32}:/);
+    assert.match(enc, /^midp:v2:[0-9a-f]{16}:m_[0-9a-f]{32}:/);
     const parts = enc.split(':');
-    assert.equal(parts.length, 8);
-    assert.equal(parts[2], codec.ref(PLAIN));
-    assert.equal(Buffer.from(parts[3], 'base64url').toString('utf8'), codec.mask(PLAIN));
+    assert.equal(parts.length, 9);
+    assert.equal(parts[2], codec.publicKeyId(), '令牌 keyId 必须等于当前公钥指纹');
+    assert.equal(parts[2], memberKeyId(rsa.publicKeyB64), 'keyId 算法=SPKI DER SHA-256 前 16 hex');
+    assert.equal(parts[3], codec.ref(PLAIN));
+    assert.equal(Buffer.from(parts[4], 'base64url').toString('utf8'), codec.mask(PLAIN));
     assert.ok(!enc.includes(PLAIN));
     assert.ok(codec.isSealed(enc));
     assert.equal(codec.publicKey(), rsa.publicKeyB64);
@@ -125,8 +170,8 @@ describe('会员号加密：算法层（公钥混合加密）', () => {
     const a = codec.seal(PLAIN);
     const b = codec.seal(PLAIN);
     assert.notEqual(a, b);
-    assert.notEqual(a.split(':')[4], b.split(':')[4], 'wrappedDEK 必须随机');
-    assert.notEqual(a.split(':')[5], b.split(':')[5], 'IV 必须随机');
+    assert.notEqual(a.split(':')[5], b.split(':')[5], 'wrappedDEK 必须随机');
+    assert.notEqual(a.split(':')[6], b.split(':')[6], 'IV 必须随机');
     assert.equal(decryptToken(a, rsa.privateKey), PLAIN);
     assert.equal(decryptToken(b, rsa.privateKey), PLAIN);
   });
@@ -140,25 +185,28 @@ describe('会员号加密：算法层（公钥混合加密）', () => {
       return buf.toString('base64url');
     };
     // 密文位翻转（GCM 标签失败）
-    const badCt = [...p]; badCt[6] = flip(p[6]);
+    const badCt = [...p]; badCt[7] = flip(p[7]);
     assert.throws(() => decryptToken(badCt.join(':'), rsa.privateKey));
     // 标签位翻转
-    const badTag = [...p]; badTag[7] = flip(p[7]);
+    const badTag = [...p]; badTag[8] = flip(p[8]);
     assert.throws(() => decryptToken(badTag.join(':'), rsa.privateKey));
     // IV 位翻转
-    const badIv = [...p]; badIv[5] = flip(p[5]);
+    const badIv = [...p]; badIv[6] = flip(p[6]);
     assert.throws(() => decryptToken(badIv.join(':'), rsa.privateKey));
     // 包裹 DEK 位翻转（RSA-OAEP 失败）
-    const badWrap = [...p]; badWrap[4] = flip(p[4]);
+    const badWrap = [...p]; badWrap[5] = flip(p[5]);
     assert.throws(() => decryptToken(badWrap.join(':'), rsa.privateKey));
     // ref 被换（AAD 不匹配 + ref 不一致）
-    assert.throws(() => decryptToken([...badCt.slice(0, 2), codec.ref('OTHER'), ...p.slice(3)].join(':'), rsa.privateKey));
+    assert.throws(() => decryptToken([...p.slice(0, 3), codec.ref('OTHER'), ...p.slice(4)].join(':'), rsa.privateKey));
     // 脱敏标签被换（连 ref 一起改也过不了 GCM；这里只换 mask 触发标签校验）
     const otherMask = Buffer.from('****999', 'utf8').toString('base64url');
-    const badMask = [...p]; badMask[3] = otherMask;
+    const badMask = [...p]; badMask[4] = otherMask;
     assert.throws(() => decryptToken(badMask.join(':'), rsa.privateKey), '脱敏标签不符必须失败');
+    // keyId 被换（AAD 绑定 keyId，解不出来）
+    const badKeyId = [...p]; badKeyId[2] = '0'.repeat(16);
+    assert.throws(() => decryptToken(badKeyId.join(':'), rsa.privateKey));
     // 结构损坏直接判非合法密文
-    assert.equal(codec.isSealed(p.slice(0, 7).join(':')), false);
+    assert.equal(codec.isSealed(p.slice(0, 8).join(':')), false);
     assert.equal(codec.isSealed(p.join(':') + ':x'), false);
     assert.equal(codec.isSealed('mid:v1:abc:def:ghi'), false);
   });
@@ -220,20 +268,52 @@ describe('会员号加密：算法层（公钥混合加密）', () => {
     const fresh = createCodec({ MEMBER_ID_PEPPER: pepper });
     const rsa2 = genRsa();
     assert.equal(fresh.setPublicKey(rsa2.publicKeyB64), rsa2.publicKeyB64);
-    assert.match(fresh.seal(PLAIN), /^midp:v1:/);
+    assert.match(fresh.seal(PLAIN), /^midp:v2:/);
     assert.throws(() => fresh.setPublicKey('junk'), KeyConfigError);
     assert.equal(fresh.publicKey(), rsa2.publicKeyB64, '非法设置不能破坏已有公钥');
   });
 
-  it('describe 只暴露公开参数（公钥位数/算法），不含私钥或 pepper', () => {
+  it('describe 只暴露公开参数（公钥位数/算法/指纹），不含私钥或 pepper', () => {
     const d = codec.describe();
     assert.equal(d.scheme, 'midp');
-    assert.equal(d.version, 1);
+    assert.equal(d.version, 2);
     assert.equal(d.publicKeyConfigured, true);
     assert.equal(d.publicKeyBits, 2048);
+    assert.equal(d.publicKeyId, codec.publicKeyId());
     const raw = JSON.stringify(d);
     assert.ok(!raw.includes(pepper));
     assert.ok(!raw.includes(rsa.publicKeyB64));
+  });
+
+  it('历史 midp:v1 八段令牌仍可校验结构与 ref；对应私钥仍能解开（兼容读取）', () => {
+    const legacy = sealLegacyV1(codec, PLAIN, rsa.publicKeyPem);
+    assert.match(legacy, /^midp:v1:m_[0-9a-f]{32}:/);
+    assert.equal(legacy.split(':').length, 8);
+    assert.equal(codec.isSealed(legacy), true);
+    const row = codec.decodeRow(codec.ref(PLAIN), legacy);
+    assert.deepEqual(Object.keys(row).sort(), ['enc', 'id', 'maskedId']);
+    assert.equal(row.maskedId, '****766');
+    assert.equal(openLegacyV1(legacy, rsa.privateKey), PLAIN);
+    assert.throws(() => codec.decodeRow(codec.ref('OTHER'), legacy), /ref 与密文不一致/);
+  });
+
+  it('clearPublicKey：重置后拒绝写入；重新设置另一把公钥后指纹随之变化', () => {
+    const fresh = createCodec({ MEMBER_ID_PEPPER: pepper, MEMBER_VAULT_PUBLIC_KEY: rsa.publicKeyB64 });
+    const before = fresh.seal(PLAIN);
+    const oldId = fresh.publicKeyId();
+    fresh.clearPublicKey();
+    assert.equal(fresh.hasPublicKey(), false);
+    assert.equal(fresh.publicKeyId(), '');
+    assert.throws(() => fresh.seal(PLAIN), (e) => e.code === 'VIP_VAULT_UNINITIALIZED');
+    const rsa2 = genRsa();
+    fresh.setPublicKey(rsa2.publicKeyB64);
+    const after = fresh.seal(PLAIN);
+    const newId = fresh.publicKeyId();
+    assert.notEqual(newId, oldId, '不同公钥必须得到不同指纹');
+    assert.equal(after.split(':')[2], newId);
+    assert.equal(before.split(':')[2], oldId);
+    assert.equal(decryptToken(after, rsa2.privateKey), PLAIN);
+    assert.throws(() => decryptToken(before, rsa2.privateKey), '旧密钥密文解不开');
   });
 });
 
@@ -271,7 +351,7 @@ after(async () => {
 });
 
 describe('会员号加密：落库与出网', () => {
-  it('扫码建档：接口只给 ref 与 maskedId，库内是 midp:v1 密文', async () => {
+  it('扫码建档：接口只给 ref 与 maskedId，库内是 midp:v2 密文', async () => {
     const r = await scan(api, sid, ut, C);
     assert.equal(r.status, 200, JSON.stringify(r.body));
     assert.equal(r.body.pid, memberRef(C));
@@ -284,7 +364,8 @@ describe('会员号加密：落库与出网', () => {
       return q.rows[0];
     });
     assert.ok(row, '新行以 ref 为主键');
-    assert.match(row.member_enc, /^midp:v1:/);
+    assert.match(row.member_enc, /^midp:v2:/);
+    assert.ok(row.member_enc.split(':')[2] === memberKeyId(MEMBER_ENV.MEMBER_VAULT_PUBLIC_KEY));
     assert.ok(!row.member_enc.includes(C));
     assert.equal(openMember(row.member_enc), C, '只有对应私钥能还原库中密文');
   });
@@ -323,7 +404,7 @@ describe('会员号加密：落库与出网', () => {
       for (const r of rows) {
         const key = r.id || r.member_id;
         assert.match(key, /^m_[0-9a-f]{32}$/, label + ' 主键必须是 ref：' + key);
-        assert.match(r.member_enc, /^midp:v1:/, label + ' 每行都要有密文');
+        assert.match(r.member_enc, /^midp:v2:/, label + ' 每行都要有密文');
         assert.ok(!r.member_enc.includes('MEMBER000'), label + ' 密文不得含原文');
       }
     }
@@ -347,7 +428,7 @@ describe('会员号加密：落库与出网', () => {
     assert.ok(!raw.includes('PRIVATE KEY'));
   });
 
-  it('CSV 导出只能拿到 midp:v1 密文：服务端无法还原原文，持私钥可还原', async () => {
+  it('CSV 导出只能拿到 midp:v2 密文：服务端无法还原原文，持私钥可还原', async () => {
     const csv = await exportCsv(api, token, { level: 'detail' });
     assert.equal(csv.status, 200);
     const table = toTable(csv.text);
@@ -355,7 +436,7 @@ describe('会员号加密：落库与出网', () => {
     assert.ok(!table.header.includes('会员号'), '服务端不得输出解密后的「会员号」列');
     const toks = table.records.map((r) => r['会员号密文']);
     assert.ok(toks.length >= 3);
-    for (const t of toks) assert.match(t, /^midp:v1:m_[0-9a-f]{32}:/);
+    for (const t of toks) assert.match(t, /^midp:v2:[0-9a-f]{16}:m_[0-9a-f]{32}:/);
     for (const plain of [A, B, C]) assert.ok(!csv.text.includes(plain), 'CSV 里不得出现明文：' + plain);
     const decoded = toks.map((t) => openMember(t));
     for (const plain of [A, B, C]) assert.ok(decoded.includes(plain), '密文应可被私钥还原：' + plain);
@@ -399,6 +480,16 @@ describe('会员号加密：落库与出网', () => {
     const same = await api.put('/api/member-vault/key', { token, publicKey: MEMBER_ENV.MEMBER_VAULT_PUBLIC_KEY });
     assert.equal(same.status, 200);
     assert.equal(same.body.ok, true);
+  });
+
+  it('环境变量预置公钥时拒绝重置（重启会被写回库），旧密钥配置保持不变', async () => {
+    const r = await api.post('/api/member-vault/reset', { token, confirm: 'RESET' });
+    assert.equal(r.status, 409, JSON.stringify(r.body));
+    assert.equal(r.body.code, 'env_public_key_configured');
+    const st = await api.get('/api/member-vault/status?token=' + encodeURIComponent(token));
+    assert.equal(st.body.initialized, true, '拒绝后公钥不得被删除');
+    const gb = await api.get('/api/member-vault/key-backup?token=' + encodeURIComponent(token));
+    assert.ok(gb.body.publicKey, '拒绝后公钥仍可读');
   });
 
   it('身份档案跨轮次连续（reset 之后重新扫码仍是老玩家）', async () => {
@@ -464,7 +555,7 @@ describe('会员号加密：落库与出网', () => {
     assert.equal(got.publicKey, payload.publicKey);
     await assert.rejects(() => MC.decrypt(gb.body.backup, 'WrongPass!'), (e) => e.code === 'DECRYPT_FAILED');
 
-    // 用跨浏览器解出的私钥解密服务端 CSV 的 midp:v1 密文
+    // 用跨浏览器解出的私钥解密服务端 CSV 的 midp:v2 密文
     const csv = await exportCsv(api, token, { level: 'detail' });
     assert.equal(csv.status, 200);
     const table = toTable(csv.text);
@@ -551,6 +642,7 @@ describe('会员号加密：无公钥冷启动与上传公钥/备份', () => {
   let tk;
   let ssid;
   let sut;
+  let firstBrowser;   // 第一节上传的浏览器密钥对（重置后用于验证旧密文仍可被旧私钥解开）
   const NO_PUB_ENV = { ...MEMBER_ENV, MEMBER_VAULT_PUBLIC_KEY: '' };
 
   before(async () => {
@@ -589,6 +681,7 @@ describe('会员号加密：无公钥冷启动与上传公钥/备份', () => {
   it('浏览器上传公钥与加密私钥备份后才允许扫码，且服务端仍无法解密', async () => {
     // 管理员浏览器里本地生成的 RSA 密钥对：公钥 + Argon2id 加密的私钥备份
     const browser = genRsa();
+    firstBrowser = browser;
     const browserPrivateB64 = browser.privateKey.export({ type: 'pkcs8', format: 'der' }).toString('base64');
     const pass = 'NoKey-Pass-2026!';
     const backup = await MC.encrypt(pass, { privateKey: browserPrivateB64, publicKey: browser.publicKeyB64 });
@@ -607,9 +700,10 @@ describe('会员号加密：无公钥冷启动与上传公钥/备份', () => {
       const q = await db.query('SELECT member_enc FROM player WHERE id = $1', [r.body.pid]);
       return q.rows[0].member_enc;
     });
-    assert.match(enc, /^midp:v1:/);
+    assert.match(enc, /^midp:v2:/);
     assert.ok(!enc.includes('AFTER-KEY-001'));
     assert.equal(decryptToken(enc, browser.privateKey), 'AFTER-KEY-001', '只有浏览器私钥能解');
+    assert.equal(enc.split(':')[2], memberKeyId(browser.publicKeyB64));
 
     // 库里只有公钥 + 加密私钥备份密文，没有私钥明文
     const storedRows = await withDb(async (db) => {
@@ -636,5 +730,99 @@ describe('会员号加密：无公钥冷启动与上传公钥/备份', () => {
     const conflict = await c.put('/api/member-vault/key', { token: tk, publicKey: other.publicKeyB64 });
     assert.equal(conflict.status, 409);
     assert.equal(conflict.body.code, 'public_key_mismatch');
+  });
+
+  it('reset：非管理员 401、确认短语错误/多余字段 400；成功后公钥与备份清空、扫码 503、写审计', async () => {
+    const before = await withDb(async (db) => {
+      const q = await db.query('SELECT member_enc FROM player WHERE id = $1', [memberRef('AFTER-KEY-001')]);
+      return q.rows[0] && q.rows[0].member_enc;
+    });
+    assert.match(before, /^midp:v2:/);
+
+    const anon = await c.post('/api/member-vault/reset', { confirm: 'RESET' });
+    assert.equal(anon.status, 401);
+    const wrong = await c.post('/api/member-vault/reset', { token: tk, confirm: 'reset' });
+    assert.equal(wrong.status, 400);
+    assert.equal(wrong.body.code, 'confirm_required');
+    const extra = await c.post('/api/member-vault/reset', { token: tk, confirm: 'RESET', force: true });
+    assert.equal(extra.status, 400);
+    assert.equal(extra.body.code, 'forbidden_field');
+    const missing = await c.post('/api/member-vault/reset', { token: tk });
+    assert.equal(missing.status, 400);
+    assert.equal(missing.body.code, 'confirm_required');
+
+    const ok = await c.post('/api/member-vault/reset', { token: tk, confirm: 'RESET' });
+    assert.equal(ok.status, 200, JSON.stringify(ok.body));
+    assert.equal(ok.body.reset, true);
+    assert.equal(ok.body.hadPublicKey, true);
+    assert.equal(ok.body.hadBackup, true);
+
+    const st = await c.get('/api/member-vault/status?token=' + encodeURIComponent(tk));
+    assert.equal(st.body.initialized, false);
+    assert.equal(st.body.backupAvailable, false);
+    const gb = await c.get('/api/member-vault/key-backup?token=' + encodeURIComponent(tk));
+    assert.equal(gb.body.initialized, false);
+    assert.equal(gb.body.publicKey, null);
+    assert.equal(gb.body.backup, null);
+
+    const rows = await withDb(async (db) => (await db.query(
+      "SELECT key FROM app_config WHERE key IN ('member_vault_public_key','member_vault_key_backup')"
+    )).rows);
+    assert.equal(rows.length, 0, '公钥与备份两行都要删掉');
+
+    const r = await scan(c, ssid, sut, 'NO-KEY-002');
+    assert.equal(r.status, 503, JSON.stringify(r.body));
+    assert.equal(r.body.code, 'member_vault_not_initialized');
+
+    // 审计留痕且不含密钥材料
+    const audit = await c.get('/api/audit?token=' + encodeURIComponent(tk));
+    assert.equal(audit.status, 200);
+    const ev = (audit.body.rows || []).find((x) => x.action === 'member_vault_reset');
+    assert.ok(ev, '必须有 member_vault_reset 审计记录');
+    const raw = JSON.stringify(ev);
+    assert.ok(!raw.includes('PRIVATE KEY'));
+  });
+
+  it('reset 后可重新设置新密钥：新数据用新公钥加密（新 keyId），旧密文原样保留且仍可用旧私钥验证', async () => {
+    // 模拟管理员浏览器：本地生成新 RSA 密钥对 + 新密码加密的备份
+    const fresh = genRsa();
+    const freshPrivateB64 = fresh.privateKey.export({ type: 'pkcs8', format: 'der' }).toString('base64');
+    const pass2 = 'After-Reset-Pass-2026!';
+    const backup2 = await MC.encrypt(pass2, { privateKey: freshPrivateB64, publicKey: fresh.publicKeyB64 });
+    const put = await c.put('/api/member-vault/key', {
+      token: tk, publicKey: fresh.publicKeyB64, backup: backup2
+    });
+    assert.equal(put.status, 200, JSON.stringify(put.body));
+    assert.equal(put.body.initialized, true);
+    assert.equal(put.body.backupSaved, true);
+
+    const r = await scan(c, ssid, sut, 'AFTER-RESET-002');
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    const row = await withDb(async (db) => {
+      const q = await db.query('SELECT member_enc FROM player WHERE id = $1', [r.body.pid]);
+      return q.rows[0].member_enc;
+    });
+    assert.match(row, /^midp:v2:/);
+    assert.equal(row.split(':')[2], memberKeyId(fresh.publicKeyB64));
+    assert.equal(decryptToken(row, fresh.privateKey), 'AFTER-RESET-002');
+
+    // 旧密文还在库里，旧私钥仍能解（服务端不动数据）
+    const oldEnc = await withDb(async (db) => {
+      const q = await db.query('SELECT member_enc FROM player WHERE id = $1', [memberRef('AFTER-KEY-001')]);
+      return q.rows[0] && q.rows[0].member_enc;
+    });
+    assert.match(oldEnc, /^midp:v2:/);
+    assert.notEqual(oldEnc.split(':')[2], memberKeyId(fresh.publicKeyB64), '新旧密文 keyId 必须不同');
+    assert.equal(decryptToken(oldEnc, firstBrowser.privateKey), 'AFTER-KEY-001');
+
+    // 跨浏览器：用新密码解出备份里的新私钥，解密新密文
+    const gb = await c.get('/api/member-vault/key-backup?token=' + encodeURIComponent(tk));
+    const unlocked = await MC.decrypt(gb.body.backup, pass2);
+    assert.equal(unlocked.privateKey, freshPrivateB64);
+    assert.deepEqual(
+      await MC.decryptMemberTokens(unlocked.privateKey, [row], { publicKey: unlocked.publicKey }),
+      ['AFTER-RESET-002']
+    );
+
   });
 });

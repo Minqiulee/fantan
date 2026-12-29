@@ -169,12 +169,12 @@ describe('竞猜归档与对账', () => {
     const table = toTable(r.text);
     assert.deepEqual(table.header, CSV_DETAIL_HEADER, '列头顺序即契约');
     assert.equal(table.rows.length, 3);
-    // 服务端无私钥：CSV 的「会员号密文」列只输出 midp:v1 公钥密文，绝不出现会员号原文；
+    // 服务端无私钥：CSV 的「会员号密文」列只输出 midp:v2 公钥密文（带 keyId），绝不出现会员号原文；
     // 管理员浏览器用密码解锁私钥后再逐条解密（这里用测试私钥验证密文确实可还原）。
     const decoded = table.records.map((rec) => openMember(rec['会员号密文'])).sort();
     assert.deepEqual(decoded, ['M,003', 'M001', 'M002'], '密文必须能用对应私钥还原成会员号原文');
     for (const rec of table.records) {
-      assert.match(rec['会员号密文'], /^midp:v1:m_[0-9a-f]{32}:/, '会员号密文列必须是 midp:v1 令牌');
+      assert.match(rec['会员号密文'], /^midp:v2:[0-9a-f]{16}:m_[0-9a-f]{32}:/, '会员号密文列必须是 midp:v2 令牌');
       assert.equal(rec['轮次号'], '1');
     }
     for (const plain of ['M001', 'M002', 'M,003']) {

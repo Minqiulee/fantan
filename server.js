@@ -1294,7 +1294,11 @@ function checkPlayerPassword(input) {
  * 两边不一致时拒绝启动（不同公钥混用会让历史密文永久无法解开）。
  * 没有公钥允许启动，但 /api/scan 会返回 503，直到管理员在页面设置密码并上传公钥。
  */
+let envVaultPublicKey = '';   // 环境变量预置的公钥（归一化后）；重置密钥前必须先从部署配置里移除
+
 async function loadMemberVaultPublicKey() {
+  envVaultPublicKey = process.env.MEMBER_VAULT_PUBLIC_KEY
+    ? memberId.normalizePublicKey(process.env.MEMBER_VAULT_PUBLIC_KEY) : '';
   const stored = await db.getConfig('member_vault_public_key');
   const current = memberId.hasPublicKey() ? memberId.publicKey() : '';
   if (stored && current && stored !== current) {
@@ -1307,6 +1311,21 @@ async function loadMemberVaultPublicKey() {
     // 环境变量预置的公钥同样落库，供其他实例/重启后统一读取（只存公钥，不是密钥）
     await db.insertConfigIfAbsent('member_vault_public_key', current);
   }
+}
+
+/**
+ * 以数据库为唯一真源同步进程内公钥（多实例 / 运行期密钥重置用）。
+ * 返回当前生效公钥（环境变量预置或空串 = 未初始化）。
+ */
+async function syncMemberVaultPublicKey() {
+  const stored = await db.getConfig('member_vault_public_key');
+  const want = stored || envVaultPublicKey || '';
+  if (want) {
+    if (memberId.publicKey() !== want) memberId.setPublicKey(want);
+  } else if (memberId.hasPublicKey()) {
+    memberId.clearPublicKey();
+  }
+  return want;
 }
 
 /* ---------------- 会员号私钥备份（服务端只存密码包裹的密文，无私钥明文） ---------------- */
@@ -2012,7 +2031,7 @@ function buildCsv(header, rows) {
 
 /* 列头常量：**顺序即契约**，下游脚本按位置/列名解析，改动等于破坏对账。
  * 对账导出不包含场次号/场次ID/场次名称等场次维度列（场次只用于导出筛选与文件名）。
- * 「会员号密文」列输出 `member_enc`（`midp:v1:…` 公钥混合加密令牌）；服务端没有私钥，
+ * 「会员号密文」列输出 `member_enc`（`midp:v2:…` 公钥混合加密令牌，兼容历史 v1）；服务端没有私钥，
  *   **无法解密**。管理员浏览器在输入「会员号加密密码」解锁本机私钥后，逐条解密并把
  *   下载文件里的该列改写为「会员号」原文；直接调用接口只能拿到密文。
  * 「特殊数字命中」「奖品」「特殊数字奖品」按该轮绑定的规则版本（rule_version）计算：
@@ -2540,15 +2559,12 @@ async function handleApi(req, res, url) {
     const deviceId = normalizeDeviceId(body.deviceId);
     if (!deviceId) return json(res, 400, { ok: false, code: 'device_invalid' });
 
-    // 加密公钥可能由管理员在页面上传并存在 app_config：多实例/热更新时按需懒加载。
-    // 没有公钥就拒绝登记（503），绝不退回明文或旧版可解密方案。
-    if (!memberId.hasPublicKey()) {
-      try {
-        const storedKey = await db.getConfig('member_vault_public_key');
-        if (storedKey) memberId.setPublicKey(storedKey);
-      } catch (e) {
-        console.error('[member-id] 读取会员号公钥失败：' + e.message);
-      }
+    // 公钥以 app_config 为唯一真源：每次扫码同步到进程内，任何实例重置密钥后立刻生效
+    // （不依赖重启，也不会拿旧公钥继续加密）。没有公钥就拒绝登记（503），绝不退回明文。
+    try {
+      await syncMemberVaultPublicKey();
+    } catch (e) {
+      console.error('[member-id] 读取会员号公钥失败：' + e.message);
     }
     if (!memberId.hasPublicKey()) {
       return json(res, 503, { ok: false, code: 'member_vault_not_initialized' });
@@ -3310,7 +3326,7 @@ async function handleApi(req, res, url) {
    *   - 公钥（非机密）上传到这里，服务端只保存公钥并向 /api/scan 提供加密能力；
    *   - 私钥用密码经 Argon2id 派生的密钥加密成「私钥备份」信封后上传；
    *     服务端只保存这份密文，没有密码、没有派生密钥，无法直接解出私钥。
-   * 任意管理员浏览器输入正确密码可解出同一把私钥，从而解密 midp:v1 密文。
+   * 任意管理员浏览器输入正确密码可解出同一把私钥，从而解密 midp:v2 密文（兼容历史 v1）。
    * 接口明确拒绝任何 password / privateKey / secret 等字段；公钥一经写入不可替换。 */
   if (req.method === 'GET' && url.pathname === '/api/member-vault/status') {
     const admin = await requireAdmin(url.searchParams.get('token') || '');
@@ -3374,6 +3390,40 @@ async function handleApi(req, res, url) {
     return json(res, 200, { ok: true, backupAvailable: true });
   }
 
+  /* 忘记密码重置：明确破坏性操作——删掉旧公钥与私钥备份，旧密文永久不可解。
+   *  - 仅管理员，请求体必须带固定确认短语 RESET（防误触/防 CSRF 式误调）；
+   *  - 环境变量 MEMBER_VAULT_PUBLIC_KEY 存在时拒绝（重启会被重新写回库，必须先改部署配置）；
+   *  - 清理后本实例立即无公钥（/api/scan 503），其他实例在下次扫码前同步到同样状态；
+   *  - 审计只记「删了什么」，不含任何密钥材料。 */
+  if (req.method === 'POST' && url.pathname === '/api/member-vault/reset') {
+    const body = await readBody(req);
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      return json(res, 400, { ok: false, code: 'bad_request' });
+    }
+    const admin = await requireAdmin(body.token);
+    if (!admin) return json(res, 401, { ok: false, code: 'unauthorized' });
+    const allowed = new Set(['token', 'confirm']);
+    for (const k of Object.keys(body)) {
+      if (!allowed.has(k)) return json(res, 400, { ok: false, code: 'forbidden_field', field: k });
+    }
+    if (body.confirm !== 'RESET') {
+      return json(res, 400, { ok: false, code: 'confirm_required' });
+    }
+    if (envVaultPublicKey || process.env.MEMBER_VAULT_PUBLIC_KEY) {
+      return json(res, 409, { ok: false, code: 'env_public_key_configured' });
+    }
+    const hadPublicKey = !!(await db.getConfig('member_vault_public_key'));
+    const hadBackup = !!(await db.getConfig('member_vault_key_backup'));
+    await db.deleteConfig('member_vault_key_backup');
+    await db.deleteConfig('member_vault_public_key');
+    memberId.clearPublicKey();
+    await audit(req, admin, 'member_vault_reset', {
+      target: 'key_vault',
+      detail: { hadPublicKey, hadBackup }
+    });
+    return json(res, 200, { ok: true, reset: true, hadPublicKey, hadBackup });
+  }
+
   if (req.method === 'PUT' && url.pathname === '/api/member-vault/key') {
     const body = await readBody(req);
     if (!body || typeof body !== 'object' || Array.isArray(body)) {
@@ -3395,8 +3445,14 @@ async function handleApi(req, res, url) {
     if (hasBackup && !validateMemberVaultBackup(body.backup)) {
       return json(res, 400, { ok: false, code: 'invalid_backup' });
     }
-    const envKey = memberId.publicKey();
-    if (envKey && envKey !== pub) {
+    // 进程内公钥可能因重置/其他实例操作而过期：先以库为准同步，再判断是否冲突
+    let current;
+    try {
+      current = await syncMemberVaultPublicKey();
+    } catch (e) {
+      return json(res, 500, { ok: false, code: 'config_read_failed' });
+    }
+    if (current && current !== pub) {
       return json(res, 409, { ok: false, code: 'public_key_mismatch' });
     }
     const stored = await db.getConfig('member_vault_public_key');

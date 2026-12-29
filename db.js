@@ -23,7 +23,7 @@
  *    - `player.id` / `identity.id` / `round_archive_entry.member_id` 存的是**盲索引**
  *      ref = HMAC-SHA256(pepper, 会员号) 前 128 位（形如 m_3f2a…），确定性、不可逆，
  *      因此仍然可以当主键、仍然保证「同一个人重复扫码幂等」
- *    - 明文放在同表的 `member_enc` 列，公钥混合加密（`midp:v1:…`：随机 DEK 用
+ *    - 明文放在同表的 `member_enc` 列，公钥混合加密（`midp:v2:…`：带公钥指纹；兼容历史 v1。随机 DEK 用
  *      AES-256-GCM 加密会员号，DEK 由管理员浏览器生成的 RSA 公钥包裹）；
  *      **服务端只保存公钥、没有私钥**，无法解密（见 lib/member-id.js）
  *    - **每一行都有密文**：不存在「无密文的明文行」，读库时缺密文直接报错（拒绝降级）
@@ -239,7 +239,7 @@ async function initArchiveTables(p) {
     CREATE TABLE IF NOT EXISTS round_archive_entry (
       archive_id    BIGINT  NOT NULL REFERENCES round_archive (archive_id), -- 所属轮次（不级联删除：归档行永不被删）
       member_id     TEXT    NOT NULL,   -- 会员号盲索引 ref（m_…）；历史归档行为明文原文
-      member_enc    TEXT,               -- 会员号密文（midp:v1:…，公钥加密、服务端不可解）；历史归档行为 NULL，不回填
+      member_enc    TEXT,               -- 会员号密文（midp:v2:…，公钥加密、服务端不可解）；历史归档行为 NULL，不回填
       odd_even      TEXT,               -- 预测单双（null = 未选这一项或未提交）
       number        INTEGER,            -- 预测数字（null = 未选这一项或未提交）
       submitted     BOOLEAN NOT NULL DEFAULT FALSE, -- 是否提交过预测（部分提交也算）
@@ -411,7 +411,7 @@ async function initDbUnlocked(p) {
       seat_no    INTEGER NOT NULL,          -- 席位号（取自席位清单，稳定不重排）
       device_id  TEXT,                      -- 绑定设备（null = 空席位）
       member_id  TEXT,                      -- 本轮该席位的会员 ref（null = 本轮未登记）
-      member_enc TEXT,                      -- 会员号密文（midp:v1:…，与 player.member_enc 同格式）
+      member_enc TEXT,                      -- 会员号密文（midp:v2:…，与 player.member_enc 同格式）
       bound_at   BIGINT,                    -- 设备绑定时间戳（毫秒）
       PRIMARY KEY (session_id, seat_no)
     );
@@ -444,7 +444,7 @@ async function initDbUnlocked(p) {
     CREATE TABLE IF NOT EXISTS player (
       session_id    TEXT NOT NULL,          -- 所属场次
       id            TEXT NOT NULL,          -- 会员号盲索引 ref（m_…）
-      member_enc    TEXT,                   -- 会员号密文（midp:v1:…，公钥加密、服务端不可解）
+      member_enc    TEXT,                   -- 会员号密文（midp:v2:…，公钥加密、服务端不可解）
       round         INTEGER NOT NULL,       -- 场次内所属轮次
       seat_no       INTEGER,                -- 本轮登记的席位号（null = 席位化之前的历史行）
       odd_even      TEXT,                   -- 预测单/双（null = 未选或未提交）
@@ -1381,6 +1381,12 @@ async function insertConfigIfAbsent(key, value) {
   return { inserted: false, value: await getConfig(key) };
 }
 
+/** 删除一个配置项（仅用于会员号加密密钥重置）；返回是否真的删掉了行。 */
+async function deleteConfig(key) {
+  const r = await getPool().query('DELETE FROM app_config WHERE key = $1', [key]);
+  return r.rowCount > 0;
+}
+
 /* ============================================================
  * 员工账号 + 登录会话（跨实例共享）
  * ------------------------------------------------------------
@@ -1970,6 +1976,7 @@ module.exports = {
   getConfig,
   setConfig,
   insertConfigIfAbsent,
+  deleteConfig,
 
   // 规则版本（奖品四档 + 特殊数字，按场次锁定）
   saveRuleVersion,

@@ -6,7 +6,9 @@
  *   - envelope 是可上传服务端的「私钥备份」密文：正确密码可解出私钥/公钥，错误密码不可解；
  *   - envelope 不含密码、派生密钥或私钥明文；篡改版本/参数/盐/IV/密文/标签必须被拒绝；
  *   - 只支持当前 v2（Argon2id）信封；旧版 v1（PBKDF2）信封按 INVALID_DATA 拒绝；
- *   - midp:v1 令牌只能用解锁出的私钥解密；标签/结构/脱敏标签/私钥任一不符即整批失败。
+ *   - midp:v2 令牌带公钥指纹 keyId：当前密钥（指纹匹配）解密失败仍整批失败；
+ *   - 旧密钥纪元密文（v2 指纹不匹配）与解不开的 v1 历史密文输出占位 STALE_PLACEHOLDER，不阻断整份导出；
+ *   - 标签/结构/脱敏标签/私钥任一不符（当前密钥 v2）即整批失败。
  */
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
@@ -197,9 +199,10 @@ describe('会员号加密密码：本机私钥备份信封（Argon2id 加密）'
   });
 });
 
-describe('会员号密文解密：midp:v1 令牌（持私钥）', () => {
+describe('会员号密文解密：midp:v2 令牌（持私钥，兼容 v1）', () => {
   const pepper = crypto.randomBytes(32).toString('base64');
   const MEMBERS = ['MEMBER0001', 'M,0002', '会员-003'];
+  const STALE = MC.STALE_PLACEHOLDER;
 
   async function setup() {
     const { keys, payload } = await makeKeys();
@@ -209,9 +212,42 @@ describe('会员号密文解密：midp:v1 令牌（持私钥）', () => {
     return { keys, payload, codec, tokens, env };
   }
 
-  it('parseMemberToken 解析八段结构；结构异常一律 INVALID_DATA', async () => {
-    const { tokens } = await setup();
+  /** 手搓历史 midp:v1 八段令牌（无 keyId、AAD 不带指纹）。 */
+  function sealLegacyV1(codec, plain, publicKeyB64) {
+    const ref = codec.ref(plain);
+    const mask = codec.mask(plain);
+    const dek = crypto.randomBytes(32);
+    const iv = crypto.randomBytes(12);
+    const cipher = crypto.createCipheriv('aes-256-gcm', dek, iv, { authTagLength: 16 });
+    cipher.setAAD(Buffer.from('member_id|midp|v1|' + ref, 'utf8'));
+    const ct = Buffer.concat([cipher.update(plain, 'utf8'), cipher.final()]);
+    const tag = cipher.getAuthTag();
+    const pub = crypto.createPublicKey({ key: Buffer.from(publicKeyB64, 'base64'), format: 'der', type: 'spki' });
+    const wrapped = crypto.publicEncrypt(
+      { key: pub, padding: crypto.constants.RSA_PKCS1_OAEP_PADDING, oaepHash: 'sha256' }, dek
+    );
+    return ['midp', 'v1', ref, Buffer.from(mask, 'utf8').toString('base64url'),
+      wrapped.toString('base64url'), iv.toString('base64url'),
+      ct.toString('base64url'), tag.toString('base64url')].join(':');
+  }
+
+  it('keyIdFromPublicKey 与 lib/member-id.js 的 publicKeyId 一致（SPKI DER SHA-256 前 16 hex）', async () => {
+    const { codec } = await setup();
+    const keys = await makeKeys();
+    const c2 = createCodec({ MEMBER_ID_PEPPER: pepper, MEMBER_VAULT_PUBLIC_KEY: keys.keys.publicKey });
+    const id = await MC.keyIdFromPublicKey(keys.keys.publicKey);
+    assert.match(id, /^[0-9a-f]{16}$/);
+    assert.equal(id, c2.publicKeyId());
+    assert.ok(codec.publicKeyId());
+    await assert.rejects(() => MC.keyIdFromPublicKey('not-base64'), (e) => e.code === 'INVALID_DATA');
+  });
+
+  it('parseMemberToken 解析 v2 九段结构（含 keyId）；结构异常一律 INVALID_DATA', async () => {
+    const { tokens, keys } = await setup();
     const p = MC.parseMemberToken(tokens[0]);
+    assert.equal(p.version, 2);
+    assert.match(p.keyId, /^[0-9a-f]{16}$/);
+    assert.equal(p.keyId, await MC.keyIdFromPublicKey(keys.publicKey));
     assert.match(p.ref, /^m_[0-9a-f]{32}$/);
     assert.equal(p.mask, '****001');
     assert.equal(p.wrapped.length % 128, 0);
@@ -222,17 +258,19 @@ describe('会员号密文解密：midp:v1 令牌（持私钥）', () => {
     const parts = tokens[0].split(':');
     const bad = [
       '',
-      'midp:v1:short',
-      parts.slice(0, 7).join(':'),
+      'midp:v2:short',
+      parts.slice(0, 8).join(':'),
       [...parts, 'extra'].join(':'),
-      ['mid:v1', ...parts.slice(1)].join(':'),
-      ['midp:v2', ...parts.slice(1)].join(':'),
-      ['midp', 'v1', 'm_xyz', ...parts.slice(3)].join(':'),
-      ['midp', 'v1', parts[2], '***', ...parts.slice(4)].join(':'),
-      ['midp', 'v1', parts[2], parts[3], parts[4].slice(0, 100), ...parts.slice(5)].join(':'),
-      ['midp', 'v1', parts[2], parts[3], parts[4], parts[5] + 'A', ...parts.slice(6)].join(':'),
-      ['midp', 'v1', parts[2], parts[3], parts[4], parts[5], parts[6], 'A'.repeat(10)].join(':'),
-      ['midp', 'v1', parts[2], parts[3], parts[4], parts[5], parts[6] + '!', parts[7]].join(':')
+      ['mid:v2', ...parts.slice(1)].join(':'),
+      ['midp:v3', ...parts.slice(1)].join(':'),
+      ['midp', 'v2', 'KEYID', ...parts.slice(3)].join(':'),
+      ['midp', 'v2', 'zzzzzzzzzzzzzzzz', ...parts.slice(3)].join(':'),
+      ['midp', 'v2', parts[2], 'm_xyz', ...parts.slice(4)].join(':'),
+      ['midp', 'v2', parts[2], parts[3], '***', ...parts.slice(5)].join(':'),
+      ['midp', 'v2', parts[2], parts[3], parts[4], parts[5].slice(0, 100), ...parts.slice(6)].join(':'),
+      ['midp', 'v2', parts[2], parts[3], parts[4], parts[5], parts[6] + 'A', ...parts.slice(7)].join(':'),
+      ['midp', 'v2', parts[2], parts[3], parts[4], parts[5], parts[6], parts[7], 'A'.repeat(10)].join(':'),
+      ['midp', 'v2', parts[2], parts[3], parts[4], parts[5], parts[6], parts[7] + '!', parts[8]].join(':')
     ];
     for (const t of bad) {
       assert.throws(() => MC.parseMemberToken(t), (e) => e.code === 'INVALID_DATA', t.slice(0, 40));
@@ -240,29 +278,92 @@ describe('会员号密文解密：midp:v1 令牌（持私钥）', () => {
     assert.throws(() => MC.parseMemberToken(null), (e) => e.code === 'INVALID_DATA');
   });
 
+  it('历史 midp:v1 八段令牌仍可解析（version=1，keyId 为空）', async () => {
+    const { keys, codec } = await setup();
+    const legacy = sealLegacyV1(codec, MEMBERS[0], keys.publicKey);
+    const p = MC.parseMemberToken(legacy);
+    assert.equal(p.version, 1);
+    assert.equal(p.keyId, '');
+    assert.equal(p.ref, codec.ref(MEMBERS[0]));
+    assert.equal(p.mask, '****001');
+  });
+
   it('用解锁出的私钥逐条解密，空字符串原样保留；输出顺序与令牌一致', async () => {
     const { keys, tokens } = await setup();
     const input = [tokens[0], '', tokens[1], tokens[2], ''];
-    const got = await MC.decryptMemberTokens(keys.privateKey, input);
+    const got = await MC.decryptMemberTokens(keys.privateKey, input, { publicKey: keys.publicKey });
     assert.deepEqual(got, [MEMBERS[0], '', MEMBERS[1], MEMBERS[2], '']);
   });
 
   it('密码解锁出的私钥可用于解密；错误密码在信封层就失败（不会进入条目解密）', async () => {
-    const { env, tokens } = await setup();
+    const { env, tokens, keys } = await setup();
     const payload = await MC.decrypt(env, PWD);
-    const got = await MC.decryptMemberTokens(payload.privateKey, tokens);
+    const got = await MC.decryptMemberTokens(payload.privateKey, tokens, { publicKey: payload.publicKey });
     assert.deepEqual(got, MEMBERS);
     await assert.rejects(() => MC.decrypt(env, 'wrong-password'), (e) => e.code === 'DECRYPT_FAILED');
+    assert.equal(payload.publicKey, keys.publicKey);
+  });
+
+  it('历史 midp:v1 令牌：对应私钥可解；解不开（旧密钥）时输出占位而不阻断整批', async () => {
+    const { keys, codec } = await setup();
+    const v1ok = sealLegacyV1(codec, 'OLD-OK-001', keys.publicKey);
+    assert.deepEqual(
+      await MC.decryptMemberTokens(keys.privateKey, [v1ok], { publicKey: keys.publicKey }),
+      ['OLD-OK-001']
+    );
+    // 不带 opts 也能解兼容的 v1
+    assert.deepEqual(await MC.decryptMemberTokens(keys.privateKey, [v1ok]), ['OLD-OK-001']);
+
+    // 换一把私钥（密钥重置后的新密钥）解旧 v1 密文 → 占位
+    const other = await makeKeys();
+    const legacyOld = sealLegacyV1(codec, 'OLD-GONE-002', keys.publicKey);
+    const got = await MC.decryptMemberTokens(
+      other.keys.privateKey, [legacyOld, v1ok, ''], { publicKey: other.keys.publicKey }
+    );
+    assert.deepEqual(got, [STALE, STALE, '']);
+  });
+
+  it('keyId 不匹配（旧密钥纪元）：输出占位，新旧密文混合批次照常返回', async () => {
+    const { keys, codec } = await setup();
+    const fresh = await makeKeys();
+    const freshCodec = createCodec({ MEMBER_ID_PEPPER: pepper, MEMBER_VAULT_PUBLIC_KEY: fresh.keys.publicKey });
+    const oldV2 = codec.seal('OLD-EPOCH-001');
+    const newV2 = freshCodec.seal('NEW-EPOCH-002');
+    assert.notEqual(oldV2.split(':')[2], newV2.split(':')[2], '不同公钥 keyId 不同');
+
+    const got = await MC.decryptMemberTokens(
+      fresh.keys.privateKey, ['', oldV2, newV2], { publicKey: fresh.keys.publicKey }
+    );
+    assert.deepEqual(got, ['', STALE, 'NEW-EPOCH-002']);
+
+    // 旧密钥（拿旧私钥解新/旧混合）仍按指纹判断：旧 keyId 匹配 → 旧密文可解，新密钥密文占位
+    const gotOld = await MC.decryptMemberTokens(
+      keys.privateKey, [oldV2, newV2], { publicKey: keys.publicKey }
+    );
+    assert.deepEqual(gotOld, ['OLD-EPOCH-001', STALE]);
+
+    // 传 keyId 也可以；非法 keyId → INVALID_DATA
+    const byId = await MC.decryptMemberTokens(
+      fresh.keys.privateKey, [oldV2, newV2], { keyId: await MC.keyIdFromPublicKey(fresh.keys.publicKey) }
+    );
+    assert.deepEqual(byId, [STALE, 'NEW-EPOCH-002']);
+    await assert.rejects(
+      () => MC.decryptMemberTokens(fresh.keys.privateKey, [newV2], { keyId: 'not-hex!' }),
+      (e) => e.code === 'INVALID_DATA'
+    );
   });
 
   it('明文含特殊字符/中文也能原样还原（UTF-8）', async () => {
     const { keys, codec } = await setup();
     const weird = '会员_0003,测试';
     const tok = codec.seal(weird);
-    assert.deepEqual(await MC.decryptMemberTokens(keys.privateKey, [tok]), [weird]);
+    assert.deepEqual(
+      await MC.decryptMemberTokens(keys.privateKey, [tok], { publicKey: keys.publicKey }),
+      [weird]
+    );
   });
 
-  it('标签/密文/包裹密钥/IV/脱敏标签被篡改：整批拒绝（ITEM_DECRYPT_FAILED），不返回部分明文', async () => {
+  it('当前密钥 v2 令牌被篡改：整批拒绝（ITEM_DECRYPT_FAILED），不返回部分明文', async () => {
     const { keys, tokens } = await setup();
     const p = tokens[0].split(':');
     const flip = (b64) => {
@@ -271,31 +372,34 @@ describe('会员号密文解密：midp:v1 令牌（持私钥）', () => {
       return buf.toString('base64url');
     };
     const badTokens = [
-      [...p.slice(0, 7), flip(p[7])].join(':'),            // tag 篡改
-      [...p.slice(0, 6), flip(p[6]), p[7]].join(':'),      // ct 篡改
-      [...p.slice(0, 4), flip(p[4]), ...p.slice(5)].join(':'), // wrapped DEK 篡改
-      [...p.slice(0, 5), flip(p[5]), ...p.slice(6)].join(':'), // IV 篡改
-      [...p.slice(0, 3), Buffer.from('****999', 'utf8').toString('base64url'), ...p.slice(4)].join(':') // 脱敏标签不符
+      [...p.slice(0, 8), flip(p[8])].join(':'),              // tag 篡改
+      [...p.slice(0, 7), flip(p[7]), p[8]].join(':'),        // ct 篡改
+      [...p.slice(0, 5), flip(p[5]), ...p.slice(6)].join(':'), // wrapped DEK 篡改
+      [...p.slice(0, 6), flip(p[6]), ...p.slice(7)].join(':'), // IV 篡改
+      [...p.slice(0, 4), Buffer.from('****999', 'utf8').toString('base64url'), ...p.slice(5)].join(':') // 脱敏标签不符
     ];
     for (const bad of badTokens) {
       await assert.rejects(
-        () => MC.decryptMemberTokens(keys.privateKey, [tokens[1], bad, tokens[2]]),
+        () => MC.decryptMemberTokens(keys.privateKey, [tokens[1], bad, tokens[2]], { publicKey: keys.publicKey }),
         (e) => e.code === 'ITEM_DECRYPT_FAILED',
         bad.slice(0, 48)
       );
     }
     // ref 换成另一个合法 ref（AAD 不匹配）
     const otherRef = createCodec({ MEMBER_ID_PEPPER: pepper, MEMBER_VAULT_PUBLIC_KEY: keys.publicKey }).ref('OTHER-MEMBER');
-    assert.notEqual(otherRef, p[2]);
-    const swapped = [...p.slice(0, 2), otherRef, ...p.slice(3)].join(':');
-    await assert.rejects(() => MC.decryptMemberTokens(keys.privateKey, [swapped]), (e) => e.code === 'ITEM_DECRYPT_FAILED');
+    assert.notEqual(otherRef, p[3]);
+    const swapped = [...p.slice(0, 3), otherRef, ...p.slice(4)].join(':');
+    await assert.rejects(
+      () => MC.decryptMemberTokens(keys.privateKey, [swapped], { publicKey: keys.publicKey }),
+      (e) => e.code === 'ITEM_DECRYPT_FAILED'
+    );
   });
 
-  it('用另一把私钥解不开（ITEM_DECRYPT_FAILED）', async () => {
-    const { tokens } = await setup();
+  it('用另一把私钥解当前指纹匹配的 v2 令牌：ITEM_DECRYPT_FAILED（不算旧纪元）', async () => {
+    const { tokens, keys } = await setup();
     const other = await makeKeys();
     await assert.rejects(
-      () => MC.decryptMemberTokens(other.keys.privateKey, tokens),
+      () => MC.decryptMemberTokens(other.keys.privateKey, tokens, { publicKey: keys.publicKey }),
       (e) => e.code === 'ITEM_DECRYPT_FAILED'
     );
   });

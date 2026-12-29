@@ -470,7 +470,7 @@
    *   - 私钥用用户输入的密码经 Argon2id（64 MiB、3 轮、并行度 1、随机 16B 盐）
    *     派生 32 字节密钥后以 AES-256-GCM 加密，形成「私钥备份」信封；
    *   - 公钥与私钥备份上传服务端（app_config），密码、派生密钥、私钥明文绝不上送；
-   *   - 任意浏览器输入正确密码都能取回备份、解出同一把私钥并解密 midp:v1 密文；
+   *   - 任意浏览器输入正确密码都能取回备份、解出同一把私钥并解密 midp:v2 密文（旧纪元/旧 v1 显示 [已失效]）；
    *   - 改密只重包同一把私钥并覆盖服务端备份，旧密码立即失效；会员号密文无需重写。
    * 解密失败：
    *   - 密码错误在解锁私钥备份时失败（DECRYPT_FAILED），不进入任何密文解密、不输出明文、不下载；
@@ -501,12 +501,16 @@
     if (!el) return;
     var v = readMemberVault();
     var hasBackup = !!(memberVaultServer.loaded && memberVaultServer.backup);
+    var hasServerPub = !!(memberVaultServer.loaded && memberVaultServer.publicKey);
     if (hasBackup) el.textContent = t('memberPwdStatusSynced');
     else if (v.state === 'ok') el.textContent = t('memberPwdStatusLocalOnly');
     else if (v.state === 'none') el.textContent = t('memberPwdStatusUnset');
     else el.textContent = t('memberPwdStatusCorrupt');
     var oldRow = $('mpOldRow');
     if (oldRow) oldRow.classList.toggle('hidden', !(hasBackup || v.state === 'ok'));
+    // 已设置过（服务端有备份/公钥，或本机有旧信封）才给出「重置密钥」入口
+    var resetRow = $('mpResetRow');
+    if (resetRow) resetRow.classList.toggle('hidden', !(hasBackup || hasServerPub || v.state === 'ok'));
   }
 
   /** 读取服务端保存的公钥与私钥备份（密文）用于状态展示；失败不覆盖本机判断。 */
@@ -656,11 +660,14 @@
     });
   }
 
-  /** 解密服务端 CSV 中的会员号密文并按原列序/行序重建为「会员号」明文 CSV。 */
-  function decryptArchiveCsv(parsed, privateKey) {
+  /**
+   * 解密服务端 CSV 中的会员号密文并按原列序/行序重建为「会员号」明文 CSV。
+   * 传入当前公钥指纹：旧密钥纪元/解不开的历史密文输出占位「[已失效]」，不再阻断整份导出。
+   */
+  function decryptArchiveCsv(parsed, privateKey, publicKey) {
     var MC = window.MemberVaultCrypto;
     var tokens = parsed.rows.map(function (r) { return r[parsed.idx] == null ? '' : String(r[parsed.idx]); });
-    return MC.decryptMemberTokens(privateKey, tokens).then(function (plains) {
+    return MC.decryptMemberTokens(privateKey, tokens, { publicKey: publicKey }).then(function (plains) {
       var outHeader = parsed.header.slice();
       outHeader[parsed.idx] = '会员号';
       var lines = [outHeader.map(csvCell).join(',')];
@@ -747,7 +754,7 @@
           }
           var parsed = validateArchiveCsvText(text);
           if (!parsed) return { err: t('exportPwdExportDataError') };
-          return decryptArchiveCsv(parsed, unlocked.privateKey).then(function (outBuf) {
+          return decryptArchiveCsv(parsed, unlocked.privateKey, unlocked.publicKey).then(function (outBuf) {
             var fallback = 'archive-detail-' + (archiveDate || 'all') + '.csv';
             return {
               buf: outBuf,
@@ -873,6 +880,45 @@
     }).then(function () { btn.disabled = false; }, function () { btn.disabled = false; });
   });
 
+  /* 忘记密码：重置密钥（破坏性操作，必须手打 RESET 确认）。
+   * 成功后清掉本机旧信封缓存与服务端状态缓存，页面回到「首次设置」分支：
+   * 输入新密码 → 浏览器生成新密钥对 → 上传新公钥与新备份。旧密文永久不可解（导出显示占位）。 */
+  function resetMemberVault() {
+    if (!token) return;
+    confirmModal({
+      type: 'warn',
+      title: t('memberPwdResetTitle'),
+      body: t('memberPwdResetBody'),
+      input: true,
+      placeholder: t('memberPwdResetPh'),
+      okText: t('memberPwdResetOk'),
+      cancelText: t('modalCancelText'),
+      validate: function (val) {
+        return val === 'RESET' ? true : t('memberPwdResetConfirmHint');
+      }
+    }).then(function (val) {
+      if (val === false || String(val).trim() !== 'RESET') return;
+      return postJson('/api/member-vault/reset', { token: token, confirm: 'RESET' }).then(function (d) {
+        if (!d || !d.ok) {
+          if (d && d.code === 'unauthorized') { forceLogout(); return; }
+          if (d && d.code === 'env_public_key_configured') { toast(t('memberPwdResetEnvWarn'), 'err'); return; }
+          toast(window.I18N.errCode(d && d.code, d) || t('memberPwdSaveFail'), 'err');
+          return;
+        }
+        try { localStorage.removeItem(MEMBER_VAULT_KEY); } catch (e) { /* 忽略 */ }
+        memberVaultServer = { loaded: true, publicKey: null, backup: null };
+        $('mpPwd').value = '';
+        if ($('mpOldPwd')) $('mpOldPwd').value = '';
+        $('mpErr').textContent = '';
+        renderMemberPwdStatus();
+        toast(t('memberPwdResetOk'), 'ok');
+      }, function () {
+        toast(t('memberPwdNetError'), 'err');
+      });
+    });
+  }
+
+  $('mpReset').addEventListener('click', resetMemberVault);
   $('entryMemberPwd').addEventListener('click', function () { showView('memberPwd'); });
   $('memberPwdBack').addEventListener('click', function () { showView(''); });
 

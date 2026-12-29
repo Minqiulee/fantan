@@ -39,7 +39,7 @@ const MEMBER_KEY = (() => {
 
 /** 服务端启动时必须带上的密钥 env（公钥 + 盲索引 pepper，无私钥）。 */
 export const MEMBER_ENV = MEMBER_KEY.env;
-/** 测试侧持有的私钥（PKCS8 base64），用于模拟管理员浏览器解密 midp:v1 令牌。 */
+/** 测试侧持有的私钥（PKCS8 base64），用于模拟管理员浏览器解密 midp 令牌。 */
 export const MEMBER_VAULT_PRIVATE_KEY = MEMBER_KEY.privateKeyB64;
 
 /** 会员号 → 盲索引 ref（与 lib/member-id.js 同一算法，供断言用）。 */
@@ -61,17 +61,43 @@ const TEST_PRIVATE_KEY = crypto.createPrivateKey({
 });
 
 /**
- * 用测试私钥解开一条 `midp:v1:…` 令牌，返回会员号原文。
+ * 会员号 → 公钥指纹 keyId（SPKI DER 的 SHA-256 前 16 个 hex 字符，与 lib/member-id.js 一致）。
+ */
+export function memberKeyId(publicKeyB64) {
+  return crypto.createHash('sha256')
+    .update(Buffer.from(publicKeyB64, 'base64'))
+    .digest('hex').slice(0, 16);
+}
+
+/**
+ * 用测试私钥解开一条 `midp:v2:…`（或历史 `midp:v1:…`）令牌，返回会员号原文。
  * 只用于验证「持私钥 + 令牌能还原原文」；服务端代码中不存在等价能力。
  */
 export function openMember(token) {
   if (token === '') return '';
   if (typeof token !== 'string') throw new Error('非法会员号密文');
   const parts = token.split(':');
-  if (parts.length !== 8 || parts[0] !== 'midp' || parts[1] !== 'v1') {
-    throw new Error('不是 midp:v1 令牌');
+  if (parts[0] !== 'midp') throw new Error('不是 midp 令牌');
+  let version;
+  let keyId = '';
+  let off = 2;
+  if (parts[1] === 'v2') {
+    if (parts.length !== 9) throw new Error('不是 midp:v2 令牌');
+    version = 'v2';
+    keyId = parts[2];
+    off = 3;
+  } else if (parts[1] === 'v1') {
+    if (parts.length !== 8) throw new Error('不是 midp:v1 令牌');
+    version = 'v1';
+  } else {
+    throw new Error('不支持的 midp 令牌版本：' + parts[1]);
   }
-  const [, , ref, maskB64, wrappedB64, ivB64, ctB64, tagB64] = parts;
+  const ref = parts[off];
+  const maskB64 = parts[off + 1];
+  const wrappedB64 = parts[off + 2];
+  const ivB64 = parts[off + 3];
+  const ctB64 = parts[off + 4];
+  const tagB64 = parts[off + 5];
   const dek = crypto.privateDecrypt(
     { key: TEST_PRIVATE_KEY, padding: crypto.constants.RSA_PKCS1_OAEP_PADDING, oaepHash: 'sha256' },
     Buffer.from(wrappedB64, 'base64url')
@@ -81,7 +107,10 @@ export function openMember(token) {
     const ct = Buffer.from(ctB64, 'base64url');
     const tag = Buffer.from(tagB64, 'base64url');
     const decipher = crypto.createDecipheriv('aes-256-gcm', dek, Buffer.from(ivB64, 'base64url'), { authTagLength: 16 });
-    decipher.setAAD(Buffer.from('member_id|midp|v1|' + ref, 'utf8'));
+    const aad = version === 'v2'
+      ? 'member_id|midp|v2|' + keyId + '|' + ref
+      : 'member_id|midp|v1|' + ref;
+    decipher.setAAD(Buffer.from(aad, 'utf8'));
     decipher.setAuthTag(tag);
     const plain = Buffer.concat([decipher.update(ct), decipher.final()]).toString('utf8');
     const expectedMask = Buffer.from(maskB64, 'base64url').toString('utf8');
@@ -485,7 +514,7 @@ export function toTable(text) {
 }
 
 /**
- * 按会员号筛出明细行：CSV 的「会员号密文」列是 midp:v1 令牌，服务端不解密；
+ * 按会员号筛出明细行：CSV 的「会员号密文」列是 midp 令牌，服务端不解密；
  * 测试用测试私钥解开后按原文/ref 匹配（空密文的历史行不参与匹配）。
  */
 export function rowsOf(table, memberId) {

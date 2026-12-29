@@ -13,9 +13,12 @@
  *
  *    只接受当前 v2（Argon2id）信封；旧版 PBKDF2 信封一律按 INVALID_DATA 拒绝。
  *
- * 2) 会员号密文解密（midp:v1 令牌）
+ * 2) 会员号密文解密（midp:v2 令牌；兼容读取历史 midp:v1）
  *    - 用密码解锁出的 RSA 私钥解开令牌里被 RSA-OAEP-SHA256 包裹的 DEK；
- *    - DEK 以 AES-256-GCM 解出会员号，AAD 绑定 ref；标签/结构/脱敏标签任一不符即失败；
+ *    - DEK 以 AES-256-GCM 解出会员号，AAD 绑定 ref（v2 额外绑定公钥指纹 keyId）；
+ *    - 标签/结构/脱敏标签任一不符即失败；
+ *    - 密钥重置后，旧公钥指纹的 v2 密文（及解不开的 v1 密文）输出占位 STALE_PLACEHOLDER，
+ *      不再阻塞整份 CSV；当前密钥指纹的 v2 密文损坏/被篡改仍整批失败；
  *    - 密码错误在解锁私钥信封时就失败（DECRYPT_FAILED），不会进入条目解密。
  * ========================================================================= */
 (function (root, factory) {
@@ -41,8 +44,13 @@
   var MAX_KEY_B64 = 8192;
   var VAULT_AAD = 'oe-member-key-vault-v2';
 
-  var TOKEN_AAD_PREFIX = 'member_id|midp|v1|';
-  var TOKEN_PARTS = 8;
+  var TOKEN_AAD_V1 = 'member_id|midp|v1|';
+  var TOKEN_AAD_V2 = 'member_id|midp|v2|';
+  var TOKEN_PARTS_V1 = 8;
+  var TOKEN_PARTS_V2 = 9;
+  var TOKEN_KEY_ID_HEX = 16;
+  /** 旧密钥纪元/无法解密的密文在导出 CSV 中的占位（不阻断整份导出）。 */
+  var STALE_PLACEHOLDER = '[已失效]';
 
   function vaultError(code) {
     var e = new Error(code);
@@ -313,7 +321,7 @@
     });
   }
 
-  /* ---------------- 会员号密文令牌解密（midp:v1） ---------------- */
+  /* ---------------- 会员号密文令牌解密（midp:v2；兼容读取 v1） ---------------- */
 
   function maskOf(plain) {
     var chars = Array.from(plain);
@@ -321,33 +329,117 @@
     return '****' + chars.slice(-3).join('');
   }
 
-  function parseMemberToken(token) {
-    if (typeof token !== 'string' || !token || token.length > 4096) throw vaultError('INVALID_DATA');
-    var parts = token.split(':');
-    if (parts.length !== TOKEN_PARTS) throw vaultError('INVALID_DATA');
-    if (parts[0] !== 'midp' || parts[1] !== 'v1') throw vaultError('INVALID_DATA');
-    if (!/^m_[0-9a-f]{32}$/.test(parts[2])) throw vaultError('INVALID_DATA');
-    var mask = utf8DecodeStrict(b64urlDecodeStrict(parts[3]));
-    if (!/^\*{4}.{0,3}$/u.test(mask)) throw vaultError('INVALID_DATA');
-    var wrapped = b64urlDecodeStrict(parts[4]);
-    if (wrapped.length < 256 || wrapped.length > 512 || wrapped.length % 128 !== 0) {
+  /**
+   * 公钥指纹：SPKI DER 的 SHA-256 前 16 个 hex 字符（与 lib/member-id.js 同一算法）。
+   * 令牌里的 keyId 与它比对，用于识别「旧密钥纪元」的密文。
+   */
+  function keyIdFromPublicKey(publicKeyB64) {
+    if (!validateKeyB64(publicKeyB64)) return Promise.reject(vaultError('INVALID_DATA'));
+    var c = getCrypto();
+    if (!c) return Promise.reject(vaultError('UNSUPPORTED'));
+    var der;
+    try { der = b64DecodeStrict(publicKeyB64); } catch (e) { return Promise.reject(e); }
+    return c.subtle.digest('SHA-256', der).then(function (buf) {
+      var bytes = new Uint8Array(buf);
+      var hex = '';
+      for (var i = 0; i < TOKEN_KEY_ID_HEX / 2; i++) hex += ('0' + bytes[i].toString(16)).slice(-2);
+      return hex;
+    }, function () {
       throw vaultError('INVALID_DATA');
-    }
-    var iv = b64urlDecodeStrict(parts[5]);
-    if (iv.length !== 12) throw vaultError('INVALID_DATA');
-    var ct = b64urlDecodeStrict(parts[6]);
-    if (ct.length < 1 || ct.length > 4096) throw vaultError('INVALID_DATA');
-    var tag = b64urlDecodeStrict(parts[7]);
-    if (tag.length !== 16) throw vaultError('INVALID_DATA');
-    return { ref: parts[2], mask: mask, wrapped: wrapped, iv: iv, ct: ct, tag: tag };
+    });
   }
 
   /**
-   * 用解锁出的 RSA 私钥（PKCS8 base64）逐条解密 midp:v1 令牌。
-   * tokens 中允许空字符串（历史行无密文），原样返回空字符串。
-   * 先校验全部令牌结构和私钥可导入；任一标签失败/错配抛 ITEM_DECRYPT_FAILED，不返回部分明文。
+   * 解析 midp 令牌。
+   *   v2: midp:v2:<keyId>:<ref>:<mask>:<wrappedDEK>:<iv>:<ct>:<tag>（9 段）
+   *   v1: midp:v1:<ref>:<mask>:<wrappedDEK>:<iv>:<ct>:<tag>（8 段，历史密文，无 keyId）
+   * 返回 { version, keyId, ref, mask, wrapped, iv, ct, tag }。
    */
-  function decryptMemberTokens(privateKeyB64, tokens) {
+  function parseMemberToken(token) {
+    if (typeof token !== 'string' || !token || token.length > 4096) throw vaultError('INVALID_DATA');
+    var parts = token.split(':');
+    if (parts[0] !== 'midp') throw vaultError('INVALID_DATA');
+    var version = parts[1];
+    var keyId = '';
+    var off = 2;
+    if (version === 'v2') {
+      if (parts.length !== TOKEN_PARTS_V2) throw vaultError('INVALID_DATA');
+      keyId = parts[2];
+      if (!/^[0-9a-f]{16}$/.test(keyId)) throw vaultError('INVALID_DATA');
+      off = 3;
+    } else if (version === 'v1') {
+      if (parts.length !== TOKEN_PARTS_V1) throw vaultError('INVALID_DATA');
+    } else {
+      throw vaultError('INVALID_DATA');
+    }
+    var ref = parts[off];
+    var maskB64 = parts[off + 1];
+    var wrappedB64 = parts[off + 2];
+    var ivB64 = parts[off + 3];
+    var ctB64 = parts[off + 4];
+    var tagB64 = parts[off + 5];
+    if (!/^m_[0-9a-f]{32}$/.test(ref)) throw vaultError('INVALID_DATA');
+    var mask = utf8DecodeStrict(b64urlDecodeStrict(maskB64));
+    if (!/^\*{4}.{0,3}$/u.test(mask)) throw vaultError('INVALID_DATA');
+    var wrapped = b64urlDecodeStrict(wrappedB64);
+    if (wrapped.length < 256 || wrapped.length > 512 || wrapped.length % 128 !== 0) {
+      throw vaultError('INVALID_DATA');
+    }
+    var iv = b64urlDecodeStrict(ivB64);
+    if (iv.length !== 12) throw vaultError('INVALID_DATA');
+    var ct = b64urlDecodeStrict(ctB64);
+    if (ct.length < 1 || ct.length > 4096) throw vaultError('INVALID_DATA');
+    var tag = b64urlDecodeStrict(tagB64);
+    if (tag.length !== 16) throw vaultError('INVALID_DATA');
+    return {
+      version: version === 'v2' ? 2 : 1,
+      keyId: keyId, ref: ref, mask: mask,
+      wrapped: wrapped, iv: iv, ct: ct, tag: tag
+    };
+  }
+
+  /** 解出一条令牌；任何密码学/标签/脱敏校验失败都 reject。 */
+  function decryptOneToken(c, privateKey, tok) {
+    return c.subtle.decrypt({ name: 'RSA-OAEP' }, privateKey, tok.wrapped).then(function (dekBuf) {
+      var dek = new Uint8Array(dekBuf);
+      if (dek.length !== 32) { dek.fill(0); throw vaultError('ITEM_DECRYPT_FAILED'); }
+      return c.subtle.importKey('raw', dek, 'AES-GCM', false, ['decrypt']).then(function (aesKey) {
+        dek.fill(0);
+        var ctTag = new Uint8Array(tok.ct.length + tok.tag.length);
+        ctTag.set(tok.ct, 0);
+        ctTag.set(tok.tag, tok.ct.length);
+        var aad = tok.version === 2
+          ? TOKEN_AAD_V2 + tok.keyId + '|' + tok.ref
+          : TOKEN_AAD_V1 + tok.ref;
+        return c.subtle.decrypt(
+          {
+            name: 'AES-GCM', iv: tok.iv,
+            additionalData: utf8Encode(aad), tagLength: 128
+          },
+          aesKey,
+          ctTag
+        );
+      }, function (e) { dek.fill(0); throw e; });
+    }).then(function (plainBuf) {
+      var plainBytes = new Uint8Array(plainBuf);
+      var plain;
+      try { plain = utf8DecodeStrict(plainBytes); } finally { plainBytes.fill(0); }
+      if (!plain || plain.length > 1024 || maskOf(plain) !== tok.mask) {
+        throw vaultError('ITEM_DECRYPT_FAILED');
+      }
+      return plain;
+    });
+  }
+
+  /**
+   * 用解锁出的 RSA 私钥（PKCS8 base64）逐条解密 midp 令牌。
+   * tokens 中允许空字符串（历史行无密文），原样返回空字符串。
+   * opts（可选）：{ publicKey } 或 { keyId } —— 当前密钥的公钥指纹。
+   *   - v2 令牌 keyId 与当前指纹不符 → 旧密钥纪元密文，输出 STALE_PLACEHOLDER（不再整批失败）；
+   *   - v2 令牌指纹匹配（或未提供指纹）但解密/标签失败 → 整批 ITEM_DECRYPT_FAILED（保留篡改检测）；
+   *   - v1 令牌无指纹：解不开按旧纪元输出 STALE_PLACEHOLDER（新数据全部为 v2）。
+   */
+  function decryptMemberTokens(privateKeyB64, tokens, opts) {
     if (!Array.isArray(tokens)) return Promise.reject(vaultError('INVALID_DATA'));
     if (!validateKeyB64(privateKeyB64)) return Promise.reject(vaultError('INVALID_DATA'));
     var c = getCrypto();
@@ -363,46 +455,43 @@
       return Promise.reject(vaultError('INVALID_DATA'));
     }
     var privDer = b64DecodeStrict(privateKeyB64);
-    return c.subtle.importKey(
-      'pkcs8', privDer, { name: 'RSA-OAEP', hash: 'SHA-256' }, false, ['decrypt']
-    ).then(function (privateKey) {
+    var keyIdPromise;
+    if (opts && typeof opts.keyId === 'string' && opts.keyId) {
+      if (!/^[0-9a-f]{16}$/.test(opts.keyId)) return Promise.reject(vaultError('INVALID_DATA'));
+      keyIdPromise = Promise.resolve(opts.keyId);
+    } else if (opts && typeof opts.publicKey === 'string' && opts.publicKey) {
+      keyIdPromise = keyIdFromPublicKey(opts.publicKey);
+    } else {
+      keyIdPromise = Promise.resolve('');
+    }
+    return Promise.all([
+      c.subtle.importKey(
+        'pkcs8', privDer, { name: 'RSA-OAEP', hash: 'SHA-256' }, false, ['decrypt']
+      ),
+      keyIdPromise
+    ]).then(function (arr) {
+      var privateKey = arr[0];
+      var currentKeyId = arr[1] || '';
       var out = [];
       var chain = Promise.resolve();
       parsed.forEach(function (tok) {
         chain = chain.then(function () {
           if (!tok) { out.push(''); return; }
-          return c.subtle.decrypt({ name: 'RSA-OAEP' }, privateKey, tok.wrapped).then(function (dekBuf) {
-            var dek = new Uint8Array(dekBuf);
-            if (dek.length !== 32) { dek.fill(0); throw vaultError('ITEM_DECRYPT_FAILED'); }
-            return c.subtle.importKey('raw', dek, 'AES-GCM', false, ['decrypt']).then(function (aesKey) {
-              dek.fill(0);
-              var ctTag = new Uint8Array(tok.ct.length + tok.tag.length);
-              ctTag.set(tok.ct, 0);
-              ctTag.set(tok.tag, tok.ct.length);
-              return c.subtle.decrypt(
-                {
-                  name: 'AES-GCM', iv: tok.iv,
-                  additionalData: utf8Encode(TOKEN_AAD_PREFIX + tok.ref), tagLength: 128
-                },
-                aesKey,
-                ctTag
-              );
-            }, function (e) { dek.fill(0); throw e; });
-          }).then(function (plainBuf) {
-            var plainBytes = new Uint8Array(plainBuf);
-            var plain;
-            try { plain = utf8DecodeStrict(plainBytes); } finally { plainBytes.fill(0); }
-            if (!plain || plain.length > 1024 || maskOf(plain) !== tok.mask) {
-              throw vaultError('ITEM_DECRYPT_FAILED');
-            }
+          if (tok.version === 2 && currentKeyId && tok.keyId !== currentKeyId) {
+            out.push(STALE_PLACEHOLDER);
+            return;
+          }
+          return decryptOneToken(c, privateKey, tok).then(function (plain) {
             out.push(plain);
-          }, function (e) {
+          }, function () {
+            if (tok.version === 1) { out.push(STALE_PLACEHOLDER); return; }
             throw vaultError('ITEM_DECRYPT_FAILED');
           });
         });
       });
       return chain.then(function () { return out; });
-    }, function () {
+    }, function (e) {
+      if (e && (e.code === 'INVALID_DATA' || e.code === 'UNSUPPORTED')) throw e;
       throw vaultError('INVALID_DATA');
     });
   }
@@ -421,6 +510,8 @@
     validateEnvelope: validateEnvelope,
     encrypt: encrypt,
     decrypt: decrypt,
+    STALE_PLACEHOLDER: STALE_PLACEHOLDER,
+    keyIdFromPublicKey: keyIdFromPublicKey,
     parseMemberToken: parseMemberToken,
     decryptMemberTokens: decryptMemberTokens
   };

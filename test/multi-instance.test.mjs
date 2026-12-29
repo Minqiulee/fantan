@@ -13,9 +13,11 @@
 import test, { before, after, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 
+import crypto from 'node:crypto';
+
 import {
-  resetSchema, startServer, makeClient, freePort,
-  login, unlock, scan, predict, confirm, resetRound, summary, memberRef
+  resetSchema, startServer, makeClient, freePort, withDb,
+  login, unlock, scan, predict, confirm, resetRound, summary, memberRef, memberKeyId
 } from './helpers.mjs';
 
 /** 极简 SSE 客户端：收集事件，支持等待某个条件成立。 */
@@ -246,5 +248,93 @@ describe('多实例：共享会话存储 / 跨实例广播 / 并发写', () => {
     // 归属场次可能因为期间新建/关闭场次被改绑过，只要求仍然指向一个真实场次
     assert.ok(check.body.sid, '必须仍然绑定到某个场次');
     assert.ok(check.body.sessions.some((s) => s.id === check.body.sid), '绑定的场次必须存在');
+  });
+});
+
+/* ---------------- 密钥重置跨实例生效 ----------------
+ * 两台实例都不走环境变量公钥（公钥由管理员页面写入 app_config）。
+ * 关键点：公钥不能只缓存在进程内存里——A 实例重置密钥后，B 实例必须立刻停用旧公钥，
+ * 不能继续拿旧公钥给新扫码加密（那会产出当前密钥解不开的密文）。 */
+describe('多实例：密钥重置跨实例生效', () => {
+  let a;
+  let b;
+  let apiA;
+  let apiB;
+  let token;
+  let sid;
+  let ut;
+  const NO_PUB_ENV = { MEMBER_VAULT_PUBLIC_KEY: '' };
+
+  function freshPub() {
+    const { publicKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+    return publicKey.export({ type: 'spki', format: 'der' }).toString('base64');
+  }
+
+  before(async () => {
+    await resetSchema();
+    const [portA, portB] = [await freePort(), await freePort()];
+    a = await startServer({ port: portA, env: { INSTANCE_ID: 'test-key-a', ...NO_PUB_ENV } });
+    b = await startServer({ port: portB, env: { INSTANCE_ID: 'test-key-b', ...NO_PUB_ENV } });
+    apiA = makeClient(a.base);
+    apiB = makeClient(b.base);
+  });
+
+  after(async () => {
+    if (a) await a.stop();
+    if (b) await b.stop();
+  });
+
+  it('A 上传公钥后 B 扫码可写；A 重置后 B 立刻 503；重新设置新公钥后 B 恢复且新密文用新指纹', async () => {
+    const admin = await login(apiA);
+    token = admin.token;
+    sid = admin.sid;
+    const u = await unlock(apiA, sid);
+    assert.equal(u.status, 200);
+    ut = u.body.ut;
+
+    // 未初始化：两台都拒绝扫码
+    const preA = await scan(apiA, sid, ut, 'K0');
+    assert.equal(preA.status, 503);
+    const preB = await scan(apiB, sid, ut, 'K0');
+    assert.equal(preB.status, 503);
+
+    // 管理员在 A 上传公钥（无备份也可）
+    const pub1 = freshPub();
+    const put1 = await apiA.put('/api/member-vault/key', { token, publicKey: pub1 });
+    assert.equal(put1.status, 200, JSON.stringify(put1.body));
+
+    // B 之前内存里没有公钥：扫码时从库里同步到 pub1，写入成功
+    const okB = await scan(apiB, sid, ut, 'K1');
+    assert.equal(okB.status, 200, JSON.stringify(okB.body));
+    const enc1 = await withDb(async (c) => {
+      const q = await c.query('SELECT member_enc FROM player WHERE id = $1', [okB.body.pid]);
+      return q.rows[0] && q.rows[0].member_enc;
+    });
+    assert.match(enc1, /^midp:v2:/);
+    assert.equal(enc1.split(':')[2], memberKeyId(pub1), '密文必须带当前公钥指纹');
+
+    // A 重置：删库里的公钥与备份 + 清 A 的内存公钥
+    const reset = await apiA.post('/api/member-vault/reset', { token, confirm: 'RESET' });
+    assert.equal(reset.status, 200, JSON.stringify(reset.body));
+    assert.equal(reset.body.hadPublicKey, true);
+
+    // B 内存里还缓存着 pub1，但扫码前必须以库为准同步 → 用旧公钥会被拦成 503，绝不继续写
+    const afterB = await scan(apiB, sid, ut, 'K2');
+    assert.equal(afterB.status, 503, JSON.stringify(afterB.body));
+    assert.equal(afterB.body.code, 'member_vault_not_initialized');
+
+    // 重新上传另一把公钥：B 恢复写入，密文指纹跟着变
+    const pub2 = freshPub();
+    assert.notEqual(memberKeyId(pub2), memberKeyId(pub1));
+    const put2 = await apiA.put('/api/member-vault/key', { token, publicKey: pub2 });
+    assert.equal(put2.status, 200, JSON.stringify(put2.body));
+    const okB2 = await scan(apiB, sid, ut, 'K2');
+    assert.equal(okB2.status, 200, JSON.stringify(okB2.body));
+    const enc2 = await withDb(async (c) => {
+      const q = await c.query('SELECT member_enc FROM player WHERE id = $1', [okB2.body.pid]);
+      return q.rows[0] && q.rows[0].member_enc;
+    });
+    assert.match(enc2, /^midp:v2:/);
+    assert.equal(enc2.split(':')[2], memberKeyId(pub2), '新密文必须用新公钥指纹');
   });
 });
